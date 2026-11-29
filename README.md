@@ -74,4 +74,6 @@ powershell -ep bypass -f .\play.ps1 'path to filename.ext'
 
 * 18-11-2026 [FEAT]: Playback support has been added for OGG Vorbis and AIFF/AIF files. Playback compatibility may vary depending on the file's encoding and audio format. Supported audio is decoded into PCM in memory for direct playback, without creating converted audio files or modifying the original files. Temporary copies may be created only to remove extraneous data before the actual audio content.
 
-* 20-11-2026 [FEAT]: Playback support has been added for AIFC files. 
+* 20-11-2026 [FEAT]: Playback support has been added for AIFC files.
+
+* 29-11-2026 [FEAT]: Playback support has been added for ALAC audio in M4A, M4B, and audio-only MOV/MP4 files, and for ALAC, PCM, IMA4, and AAC audio in CAF files. AAC in CAF is remuxed to ADTS without re-encoding.
