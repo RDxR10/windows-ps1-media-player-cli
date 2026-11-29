@@ -8,7 +8,7 @@ $ErrorActionPreference = 'Stop'
 $MusicDir = $PSScriptRoot
 if ([string]::IsNullOrWhiteSpace($MusicDir)) { $MusicDir = (Get-Location).Path }
 
-$AudioExt = @('.mp3', '.wav', '.flac', '.m4a', '.aac', '.wma', '.ogg', '.aiff', '.aif', '.aifc')
+$AudioExt = @('.mp3', '.wav', '.flac', '.m4a', '.m4b', '.aac', '.wma', '.ogg', '.aiff', '.aif', '.aifc', '.alac', '.caf')
 $VideoExt = @('.mp4', '.mkv', '.avi', '.mov', '.wmv', '.m4v')
 $AllExt   = $AudioExt + $VideoExt
 
@@ -1094,6 +1094,747 @@ public static class WavFloatConverter {
     }
 	
 }
+
+internal static class BinaryRead
+{
+    internal static string Tag(byte[] b, int o)
+    {
+        return Encoding.ASCII.GetString(b, o, 4);
+    }
+
+    internal static uint BE32(byte[] b, int o)
+    {
+        return ((uint)b[o] << 24) | ((uint)b[o + 1] << 16) |
+               ((uint)b[o + 2] << 8) | b[o + 3];
+    }
+
+    internal static int BE16(byte[] b, int o)
+    {
+        return (b[o] << 8) | b[o + 1];
+    }
+}
+
+// Remuxes AAC stored in a CAF ('aac ', 'aach', 'aacp') into an ADTS stream that Media Foundation can play.
+// No audio is re-encoded: each CAF packet becomes one ADTS frame. Encoder priming/remainder trimming is not applied.
+internal static class CafAacDemux
+{
+    private static readonly int[] AacRates = { 96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350 };
+
+    private static byte[] ReadAt(FileStream fs, long offset, int count)
+    {
+        byte[] b = new byte[count];
+        fs.Position = offset;
+        int got = 0;
+        while (got < count)
+        {
+            int r = fs.Read(b, got, count - got);
+            if (r <= 0) throw new EndOfStreamException();
+            got += r;
+        }
+        return b;
+    }
+
+    private static long BE64(byte[] b, int o)
+    {
+        ulong v = 0;
+        for (int i = 0; i < 8; i++) v = (v << 8) | b[o + i];
+        return unchecked((long)v);
+    }
+
+    private static bool IsAacTag(string t)
+    {
+        return t == "aac " || t == "aach" || t == "aacp";
+    }
+
+    public static bool IsCafAac(string path)
+    {
+        try
+        {
+            using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+            {
+                if (fs.Length < 8 + 12 + 32) return false;
+                byte[] h = ReadAt(fs, 0, 8 + 12 + 32);
+                if (BinaryRead.Tag(h, 0) != "caff" || BinaryRead.Tag(h, 8) != "desc") return false;
+                return IsAacTag(BinaryRead.Tag(h, 8 + 12 + 8));
+            }
+        }
+        catch { return false; }
+    }
+
+    private static int ReadDescLen(byte[] d, ref int p)
+    {
+        int len = 0;
+        for (int i = 0; i < 4; i++)
+        {
+            if (p >= d.Length) return -1;
+            byte b = d[p++];
+            len = (len << 7) | (b & 0x7F);
+            if ((b & 0x80) == 0) return len;
+        }
+        return -1;
+    }
+
+    // The CAF magic cookie is an MPEG-4 ES_Descriptor (optionally inside an 'esds' atom); the
+    // AudioSpecificConfig is the DecoderSpecificInfo (tag 0x05) inside it. A bare ASC is also accepted.
+    private static byte[] FindAsc(byte[] k)
+    {
+        int p = 0;
+        if (k.Length >= 12 && BinaryRead.Tag(k, 4) == "esds") p = 12;
+        if (p < k.Length && k[p] == 0x03)
+        {
+            p++;
+            if (ReadDescLen(k, ref p) < 0) return null;
+            p += 2;
+            if (p >= k.Length) return null;
+            int fl = k[p++];
+            if ((fl & 0x80) != 0) p += 2;
+            if ((fl & 0x40) != 0) { if (p >= k.Length) return null; p += 1 + k[p]; }
+            if ((fl & 0x20) != 0) p += 2;
+            if (p >= k.Length || k[p] != 0x04) return null;
+            p++;
+            if (ReadDescLen(k, ref p) < 0) return null;
+            p += 13;
+            if (p >= k.Length || k[p] != 0x05) return null;
+            p++;
+            int l = ReadDescLen(k, ref p);
+            if (l < 2 || p + l > k.Length) return null;
+            byte[] asc = new byte[l];
+            Array.Copy(k, p, asc, 0, l);
+            return asc;
+        }
+        if (k.Length >= 2 && k.Length <= 16) return (byte[])k.Clone();
+        return null;
+    }
+
+    private static int GetBits(byte[] d, ref int pos, int n)
+    {
+        int v = 0;
+        for (int i = 0; i < n; i++)
+        {
+            int byteIdx = pos >> 3;
+            if (byteIdx >= d.Length) throw new EndOfStreamException();
+            v = (v << 1) | ((d[byteIdx] >> (7 - (pos & 7))) & 1);
+            pos++;
+        }
+        return v;
+    }
+
+    private static string ParseAsc(byte[] asc, double descRate, out int profile, out int freqIdx, out int chanCfg)
+    {
+        profile = 0; freqIdx = 0; chanCfg = 0;
+        try
+        {
+            int pos = 0;
+            int aot = GetBits(asc, ref pos, 5);
+            if (aot == 31) aot = 32 + GetBits(asc, ref pos, 6);
+            int fi = GetBits(asc, ref pos, 4);
+            if (fi == 15)
+            {
+                int rate = GetBits(asc, ref pos, 24);
+                fi = Array.IndexOf(AacRates, rate);
+            }
+            int cc = GetBits(asc, ref pos, 4);
+            if (aot == 5 || aot == 29)
+            {
+                // Explicit HE-AAC signalling: extension rate, then the real (core) object type.
+                int efi = GetBits(asc, ref pos, 4);
+                if (efi == 15) GetBits(asc, ref pos, 24);
+                aot = GetBits(asc, ref pos, 5);
+                if (aot == 31) aot = 32 + GetBits(asc, ref pos, 6);
+            }
+            if (fi < 0 || fi > 12) fi = Array.IndexOf(AacRates, (int)Math.Round(descRate));
+            if (fi < 0 || fi > 12) return "CAF AAC: unsupported sample rate";
+            if (aot < 1 || aot > 4) return "CAF AAC: unsupported AAC object type " + aot;
+            if (cc < 1 || cc > 7) return "CAF AAC: unsupported channel configuration " + cc;
+            profile = aot - 1; freqIdx = fi; chanCfg = cc;
+            return null;
+        }
+        catch (EndOfStreamException) { return "CAF AAC: truncated AudioSpecificConfig"; }
+    }
+
+    // Returns null on success, otherwise an error message. outPath is only left behind on success.
+    public static string ExtractAdts(string path, string outPath)
+    {
+        try
+        {
+            using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+            {
+                long len = fs.Length;
+                if (len < 8 + 12 + 32) return "CAF AAC: file is too short";
+                byte[] hd = ReadAt(fs, 0, 8);
+                if (BinaryRead.Tag(hd, 0) != "caff" || BinaryRead.BE16(hd, 4) != 1) return "CAF AAC: not a CAF file";
+
+                double rate = 0; string fmt = null; uint bpp = 0;
+                long kukiOff = -1, kukiSize = 0, paktOff = -1, paktSize = 0, dataOff = -1, dataSize = 0;
+                long pos = 8;
+                while (pos + 12 <= len)
+                {
+                    byte[] ch = ReadAt(fs, pos, 12);
+                    string type = BinaryRead.Tag(ch, 0);
+                    long size = BE64(ch, 4);
+                    long body = pos + 12;
+					if (size < -1)
+					{
+						return "CAF AAC: invalid chunk size";
+					}
+					if (size == -1)
+					{
+						if (type != "data")
+							return "CAF AAC: unexpected unknown-size chunk";
+						size = len - body;
+					}
+                    if (size > len - body) return "CAF AAC: truncated chunk";
+                    if (type == "desc")
+                    {
+                        if (size < 32) return "CAF AAC: description chunk is too short";
+                        byte[] d = ReadAt(fs, body, 32);
+                        byte[] rb = new byte[8];
+                        for (int i = 0; i < 8; i++) rb[i] = d[7 - i];
+                        rate = BitConverter.ToDouble(rb, 0);
+                        fmt = BinaryRead.Tag(d, 8);
+                        bpp = BinaryRead.BE32(d, 16);
+                    }
+                    else if (type == "kuki") { kukiOff = body; kukiSize = size; }
+                    else if (type == "pakt") { paktOff = body; paktSize = size; }
+                    else if (type == "data") { dataOff = body; dataSize = size; }
+                    pos = body + size;
+                }
+                if (fmt == null || !IsAacTag(fmt)) return "CAF AAC: not an AAC CAF";
+                if (kukiOff < 0 || kukiSize < 2 || kukiSize > 4096) return "CAF AAC: missing codec configuration";
+                if (dataOff < 0 || dataSize < 5) return "CAF AAC: missing audio data";
+
+                int profile, freqIdx, chanCfg;
+                byte[] asc = FindAsc(ReadAt(fs, kukiOff, (int)kukiSize));
+                if (asc == null) return "CAF AAC: unreadable codec configuration";
+                string ascError = ParseAsc(asc, rate, out profile, out freqIdx, out chanCfg);
+                if (ascError != null) return ascError;
+
+                // Packet sizes.
+                long audioStart = dataOff + 4;            // 4-byte edit count precedes the packets
+                long audioSize = dataSize - 4;
+                System.Collections.Generic.List<int> sizes = new System.Collections.Generic.List<int>();
+                if (bpp != 0)
+                {	
+					if (bpp > 8184u) return "CAF AAC: packet size exceeds ADTS limit";
+					if (audioSize % bpp != 0) return "CAF AAC: audio data ends with a partial packet";
+                    if (audioSize / bpp > 10000000L) return "CAF AAC: too many packets";
+                    for (long i = 0; i < audioSize / bpp; i++) sizes.Add((int)bpp);
+                }
+                else
+                {
+                    if (paktOff < 0 || paktSize < 24) return "CAF AAC: missing packet table";
+                    long packets = BE64(ReadAt(fs, paktOff, 8), 0);
+                    if (packets <= 0 || packets > 10000000L) return "CAF AAC: invalid packet count";
+                    byte[] pt = ReadAt(fs, paktOff + 24, (int)(paktSize - 24));
+                    int q = 0;
+                    for (long i = 0; i < packets; i++)
+                    {
+                        long v = 0; int n = 0; bool done = false;
+                        while (q < pt.Length && n < 5)
+                        {
+                            byte b = pt[q++]; n++;
+                            v = (v << 7) | (uint)(b & 0x7F);
+                            if ((b & 0x80) == 0) { done = true; break; }
+                        }
+                        if (!done || v < 1 || v > 8184) return "CAF AAC: invalid packet size";
+                        sizes.Add((int)v);
+                    }
+                }
+                long total = 0;
+                for (int i = 0; i < sizes.Count; i++) total += sizes[i];
+                if (sizes.Count == 0 || total > audioSize) return "CAF AAC: packet table does not fit the audio data";
+
+                bool ok = false;
+                try
+                {
+                    using (FileStream o = new FileStream(outPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                    {
+                        byte[] hdr = new byte[7];
+                        long off = audioStart;
+                        for (int i = 0; i < sizes.Count; i++)
+                        {
+                            int sz = sizes[i];
+                            int fl = sz + 7;
+                            hdr[0] = 0xFF;
+                            hdr[1] = 0xF1;                                                   // MPEG-4, layer 0, no CRC
+                            hdr[2] = (byte)((profile << 6) | (freqIdx << 2) | (chanCfg >> 2));
+                            hdr[3] = (byte)(((chanCfg & 3) << 6) | (fl >> 11));
+                            hdr[4] = (byte)((fl >> 3) & 0xFF);
+                            hdr[5] = (byte)(((fl & 7) << 5) | 0x1F);
+                            hdr[6] = 0xFC;
+                            o.Write(hdr, 0, 7);
+                            byte[] pk = ReadAt(fs, off, sz);
+                            o.Write(pk, 0, sz);
+                            off += sz;
+                        }
+                    }
+                    ok = true;
+                }
+                finally
+                {
+                    if (!ok) { try { File.Delete(outPath); } catch { } }
+                }
+                return null;
+            }
+        }
+        catch (EndOfStreamException) { return "CAF AAC: truncated file"; }
+        catch (IOException ex) { return "CAF AAC: " + ex.Message; }
+    }
+}
+
+internal static class CafPcmDecoder
+{
+    private const uint FloatFlag = 1u;
+    private const uint LittleEndianFlag = 2u;
+    private const uint SignedFlag = 4u;
+    private const uint PackedFlag = 8u;
+    private const uint AlignedHighFlag = 16u;
+    private const uint NonInterleavedFlag = 32u;
+
+    
+    
+    private static long BE64Signed(byte[] b, int o)
+    {
+        ulong v = ((ulong)b[o] << 56) | ((ulong)b[o + 1] << 48) |
+                  ((ulong)b[o + 2] << 40) | ((ulong)b[o + 3] << 32) |
+                  ((ulong)b[o + 4] << 24) | ((ulong)b[o + 5] << 16) |
+                  ((ulong)b[o + 6] << 8) | b[o + 7];
+        return unchecked((long)v);
+    }
+
+    private static byte[] ReadExact(FileStream fs, long offset, int count)
+    {
+        if (offset < 0 || count < 0 || offset > fs.Length || count > fs.Length - offset)
+            throw new EndOfStreamException("CAF chunk is outside the file");
+        byte[] b = new byte[count];
+        fs.Position = offset;
+        int got = 0;
+        while (got < count)
+        {
+            int n = fs.Read(b, got, count - got);
+            if (n <= 0) throw new EndOfStreamException("CAF chunk is truncated");
+            got += n;
+        }
+        return b;
+    }
+
+    private static double ReadBEFloat64(byte[] b, int o)
+    {
+        byte[] v = new byte[8];
+        for (int i = 0; i < 8; i++) v[i] = b[o + 7 - i];
+        return BitConverter.ToDouble(v, 0);
+    }
+
+    private static int DefaultChannelMask(int ch)
+    {
+        switch (ch)
+        {
+            case 1: return 0x4;    // front center
+            case 2: return 0x3;    // front left/right
+            case 3: return 0x7;    // front left/right/center
+            case 4: return 0x33;   // front left/right + back left/right
+            case 5: return 0x37;   // front left/right/center + back left/right
+            case 6: return 0x3F;   // 5.1
+            case 7: return 0x13F;  // 6.1
+            case 8: return 0x63F;  // 7.1
+            default: return 0;
+        }
+    }
+
+    private static double ReadSample(byte[] raw, int o, int bytes, int bits,
+                                    bool isFloat, bool isSigned, bool little, bool alignedHigh)
+    {
+        if (isFloat)
+        {
+            if (bits == 32)
+            {
+                uint u = 0;
+                if (little)
+                {
+                    for (int i = 3; i >= 0; i--) u = (u << 8) | raw[o + i];
+                }
+                else
+                {
+                    for (int i = 0; i < 4; i++) u = (u << 8) | raw[o + i];
+                }
+                byte[] fb = BitConverter.GetBytes(u);
+                return BitConverter.ToSingle(fb, 0);
+            }
+            if (bits == 64)
+            {
+                ulong u = 0;
+                if (little)
+                {
+                    for (int i = 7; i >= 0; i--) u = (u << 8) | raw[o + i];
+                }
+                else
+                {
+                    for (int i = 0; i < 8; i++) u = (u << 8) | raw[o + i];
+                }
+                byte[] db = BitConverter.GetBytes(u);
+                return BitConverter.ToDouble(db, 0);
+            }
+            throw new InvalidDataException("CAF LPCM float must be 32- or 64-bit");
+        }
+
+        ulong v = 0;
+        if (little)
+        {
+            for (int i = bytes - 1; i >= 0; i--) v = (v << 8) | raw[o + i];
+        }
+        else
+        {
+            for (int i = 0; i < bytes; i++) v = (v << 8) | raw[o + i];
+        }
+
+        int shift = bytes * 8 - bits;
+        if (alignedHigh && shift > 0) v >>= shift;
+
+        if (bits == 8)
+        {
+            if (isSigned) return unchecked((sbyte)(byte)v) / 128.0;
+            return ((int)(byte)v - 128) / 128.0;
+        }
+        ulong sign = 1UL << (bits - 1);
+        if (isSigned)
+        {
+            long sv = (v & sign) != 0
+                ? unchecked((long)(v | (~0UL << bits)))
+                : (long)v;
+            return sv / (double)sign;
+        }
+        return ((double)v - sign) / sign;
+    }
+
+	private static int[] IdentityOrder(int channels)
+	{
+		int[] o = new int[channels];
+		for (int i = 0; i < channels; i++) o[i] = i;
+		return o;
+	}
+
+	private static int PopCount(int v)
+	{
+		int n = 0;
+		uint u = unchecked((uint)v);
+		while (u != 0) { u &= u - 1; n++; }
+		return n;
+	}
+
+	// Windows SPEAKER_* bit for one CAF channel label, or -1 when unsupported.
+	private static int CafLabelToWindowsSpeakerBit(uint label)
+	{
+		switch (label)
+		{
+			case 1:  return 0x00001; // Left
+			case 2:  return 0x00002; // Right
+			case 3:  return 0x00004; // Center
+			case 4:  return 0x00008; // LFE
+			case 5:  return 0x00010; // Left surround
+			case 6:  return 0x00020; // Right surround
+			case 7:  return 0x00040; // Left center
+			case 8:  return 0x00080; // Right center
+			case 9:  return 0x00100; // Center surround
+			case 10: return 0x00200; // Left surround direct
+			case 11: return 0x00400; // Right surround direct
+			case 12: return 0x00800; // Top center surround
+			case 13: return 0x01000; // Vertical height left
+			case 14: return 0x02000; // Vertical height center
+			case 15: return 0x04000; // Vertical height right
+			case 16: return 0x08000; // Top back left
+			case 17: return 0x10000; // Top back center
+			case 18: return 0x20000; // Top back right
+			case 33: return 0x00010; // Rear surround left
+			case 34: return 0x00020; // Rear surround right
+			case 44: return 0x00100; // Center surround direct
+			default: return -1;
+		}
+	}
+
+	// CAF/Core Audio channel-bitmap bits 0..17 are numerically identical to the Windows SPEAKER_* bits,
+	// and the channels in the data are stored in ascending bit order, so no reordering is needed.
+	private static int ConvertCafBitmapToWindowsMask(uint bitmap, int channels, int fallbackMask)
+	{
+		if ((bitmap & 0xFFFC0000u) != 0) return fallbackMask;
+		int mask = unchecked((int)bitmap);
+		return PopCount(mask) == channels ? mask : fallbackMask;
+	}
+
+	// Speaker bits in FILE channel order for the Core Audio layout tags whose channel order is unambiguous.
+	// MPEG 3.0 A/B (113/114) are deliberately omitted because Apple's ALAC headers and Core Audio disagree
+	// about which of the two is "C L R"; they fall back to the default order.
+	private static int[] CafLayoutTagSpeakerBits(int layoutId, int channels)
+	{
+		const int L = 0x1, R = 0x2, C = 0x4, LFE = 0x8, Ls = 0x10, Rs = 0x20, Lc = 0x40, Rc = 0x80, Cs = 0x100;
+		int[] bits;
+		switch (layoutId)
+		{
+			case 100: bits = new int[] { C }; break;                              // Mono
+			case 101: case 102: case 103: case 106:
+				bits = new int[] { L, R }; break;                                // Stereo variants
+			case 108: bits = new int[] { L, R, Ls, Rs }; break;                   // Quadraphonic
+			case 116: bits = new int[] { C, L, R, Cs }; break;                    // MPEG 4.0 B
+			case 117: bits = new int[] { L, R, C, Ls, Rs }; break;                // MPEG 5.0 A
+			case 120: bits = new int[] { C, L, R, Ls, Rs }; break;                // MPEG 5.0 D
+			case 121: bits = new int[] { L, R, C, LFE, Ls, Rs }; break;           // MPEG 5.1 A
+			case 124: bits = new int[] { C, L, R, Ls, Rs, LFE }; break;           // MPEG 5.1 D
+			case 126: bits = new int[] { L, R, C, LFE, Ls, Rs, Lc, Rc }; break;   // MPEG 7.1 A
+			case 127: bits = new int[] { C, Lc, Rc, L, R, Ls, Rs, LFE }; break;   // MPEG 7.1 B
+			case 142: bits = new int[] { C, L, R, Ls, Rs, Cs, LFE }; break;       // AAC 6.1
+			default: return null;
+		}
+		return bits.Length == channels ? bits : null;
+	}
+
+	//private static int CafLayoutTagToWindowsMask(int layoutId, int channels, int fallbackMask)
+	//{
+	//	int[] bits = CafLayoutTagSpeakerBits(layoutId, channels);
+	//	if (bits == null) return fallbackMask;
+	//	int mask = 0;
+	//	for (int i = 0; i < bits.Length; i++) mask |= bits[i];
+	//	return PopCount(mask) == channels ? mask : fallbackMask;
+	//}
+
+	// Resolves a CAF 'chan' chunk to a Windows channel mask plus a source-channel order.
+	// order[outputIndex] = index of the channel in the file. Windows expects channel data in ascending
+	// speaker-bit order, so channels stored in another order are reordered. Any unusable or inconsistent
+	// layout falls back to the default mask and the file order.
+	private static int ChannelLayoutFromChan(byte[] raw, int channels, int fallbackMask, out int[] order)
+	{
+		order = IdentityOrder(channels);
+		if (raw == null || raw.Length < 12) return fallbackMask;
+
+		uint tag = BinaryRead.BE32(raw, 0);
+		uint bitmap = BinaryRead.BE32(raw, 4);
+		uint descriptions = BinaryRead.BE32(raw, 8);
+
+		const uint UseBitmap = 0x00010000;   // kCAFChannelLayoutTag_UseChannelBitmap
+		const uint UseDescriptions = 0;      // kCAFChannelLayoutTag_UseChannelDescriptions
+
+		if (tag == UseBitmap)
+			return ConvertCafBitmapToWindowsMask(bitmap, channels, fallbackMask);
+
+		int[] bits;
+		if (tag == UseDescriptions)
+		{
+			if (descriptions != (uint)channels) return fallbackMask;
+			if (12L + (long)descriptions * 20L > raw.Length) return fallbackMask;
+			bits = new int[channels];
+			for (int i = 0; i < channels; i++)
+			{
+				int bit = CafLabelToWindowsSpeakerBit(BinaryRead.BE32(raw, 12 + i * 20));
+				if (bit < 0) return fallbackMask;
+				bits[i] = bit;
+			}
+		}
+		else
+		{
+			int layoutId = (int)(tag >> 16);
+			int tagChannels = (int)(tag & 0xFFFF);
+			if (tagChannels != channels) return fallbackMask;
+			bits = CafLayoutTagSpeakerBits(layoutId, channels);
+			if (bits == null) return fallbackMask;
+		}
+
+		int mask = 0;
+		for (int i = 0; i < bits.Length; i++)
+		{
+			if ((mask & bits[i]) != 0) return fallbackMask;   // duplicate speaker
+			mask |= bits[i];
+		}
+		if (PopCount(mask) != channels) return fallbackMask;
+
+		int[] keys = (int[])bits.Clone();
+		int[] idx = IdentityOrder(channels);
+		Array.Sort(keys, idx);
+		order = idx;
+		return mask;
+	}
+
+    public static string Decode(string path, out byte[] pcm, out int channels,
+                               out int sampleRate, out int channelMask)
+    {
+        pcm = null; channels = 0; sampleRate = 0; channelMask = 0;
+        try
+        {
+            using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+            {
+                if (fs.Length < 8) return "CAF: file header is truncated";
+                byte[] head = ReadExact(fs, 0, 8);
+                if (BinaryRead.Tag(head, 0) != "caff") return "CAF: invalid file signature";
+                if (head[4] != 0 || head[5] != 1) return "CAF: unsupported file version";
+
+                long pos = 8, descOffset = -1, descSize = 0, dataOffset = -1, dataSize = -1, chanOffset = -1, chanSize = 0;
+                for (int guard = 0; guard < 4096 && pos + 12 <= fs.Length; guard++)
+                {
+                    byte[] ch = ReadExact(fs, pos, 12);
+                    string type = BinaryRead.Tag(ch, 0);
+                    long size = BE64Signed(ch, 4);
+                    long body = pos + 12;
+                    if (size < -1) return "CAF: invalid chunk size";
+                    if (size == -1) size = fs.Length - body;
+                    if (size < 0 || size > fs.Length - body) return "CAF: chunk exceeds file bounds";
+
+                    if (type == "desc")
+                    {
+                        if (size < 32) return "CAF: description chunk is too short";
+                        descOffset = body; descSize = size;
+                    }
+                    else if (type == "data")
+                    {
+                        if (size < 4) return "CAF: data chunk has no edit count";
+                        // The 4-byte mEditCount only counts how often the file was edited (it keeps related
+                        // chunks in sync); the sample data that follows is valid at any value, so ignore it.
+                        dataOffset = body + 4; dataSize = size - 4;
+                    }
+					else if (type == "chan")
+					{
+						if (size >= 12)
+						{
+							chanOffset = body;
+							chanSize = size;
+						}
+					}
+
+                    pos = body + size;
+                    if (pos >= fs.Length) break;
+                }
+				if (pos + 12 <= fs.Length) return "CAF: too many chunks (scan limit exceeded)";
+                if (descOffset < 0) return "CAF: missing desc chunk";
+                if (dataOffset < 0) return "CAF: missing data chunk";
+                byte[] desc = ReadExact(fs, descOffset, 32);
+                double hz = ReadBEFloat64(desc, 0);
+                string format = BinaryRead.Tag(desc, 8);
+                uint flags = BinaryRead.BE32(desc, 12);
+                uint bytesPerPacket = BinaryRead.BE32(desc, 16);
+                uint framesPerPacket = BinaryRead.BE32(desc, 20);
+                uint chCount = BinaryRead.BE32(desc, 24);
+                uint bitCount = BinaryRead.BE32(desc, 28);
+
+                if (format == "ima4")
+                {
+                    // QuickTime IMA 4:1 ADPCM: constant-rate packets of 64 frames, 34 bytes per channel,
+                    // decoded by the same block decoder the AIFF-C 'ima4' path uses.
+                    if (Double.IsNaN(hz) || Double.IsInfinity(hz) || hz < 1 || hz > 768000)
+                        return "CAF: invalid sample rate";
+                    if (chCount < 1 || chCount > 2) return "CAF: unsupported ima4 channel count";
+                    if (framesPerPacket != 64 || bytesPerPacket != 34u * chCount)
+                        return "CAF: unsupported ima4 packet geometry";
+					int packetBytes = checked(34 * (int)chCount);
+                    if (dataSize <= 0 || dataSize > Int32.MaxValue)
+                        return "CAF: ima4 data is empty or too large for in-memory playback";
+					if (dataSize % packetBytes != 0)
+						return "CAF: ima4 data ends with a partial packet";
+                    byte[] imaRaw = ReadExact(fs, dataOffset, (int)dataSize);
+                    byte[] imaPcm;
+                    string imaError = AiffDecoder.DecodeIma4Packets(imaRaw, (int)chCount, out imaPcm);
+                    if (imaError != null) return imaError;
+                    pcm = imaPcm;
+                    channels = (int)chCount;
+                    sampleRate = (int)Math.Round(hz);
+                    channelMask = DefaultChannelMask(channels);
+                    return null;
+                }
+                if (format != "lpcm") return "CAF: unsupported codec '" + format + "' (PCM, ALAC, IMA4 or AAC required)";
+                if (Double.IsNaN(hz) || Double.IsInfinity(hz) || hz < 1 || hz > 768000)
+                    return "CAF: invalid sample rate";
+                if (chCount < 1 || chCount > 8) return "CAF: unsupported channel count";
+                if (framesPerPacket != 1 || bytesPerPacket == 0)
+                    return "CAF: unsupported LPCM packet geometry";
+
+                bool isFloat = (flags & FloatFlag) != 0;
+                bool little = (flags & LittleEndianFlag) != 0;
+                bool isSigned = !isFloat;
+                bool nonInterleaved = (flags & NonInterleavedFlag) != 0;
+                if (isFloat && bitCount != 32 && bitCount != 64)
+                    return "CAF: LPCM float must be 32- or 64-bit";
+                if (!isFloat && bitCount != 8 && bitCount != 16 && bitCount != 24 && bitCount != 32)
+                    return "CAF: unsupported LPCM integer bit depth";
+                int packedBytes = checked((int)((bitCount + 7) / 8));
+                int chn = (int)chCount;
+                int bytes;
+                if ((flags & PackedFlag) != 0)
+                {
+                    bytes = packedBytes;
+                }
+                else
+                {
+                    if (nonInterleaved) bytes = checked((int)bytesPerPacket);
+                    else
+                    {
+                        if (bytesPerPacket % chn != 0) return "CAF: LPCM packet size is not channel-aligned";
+                        bytes = checked((int)(bytesPerPacket / chn));
+                    }
+                }
+                if (bytes < packedBytes || bytes > 8)
+                    return "CAF: invalid LPCM sample storage size";
+                if (isFloat && bytes != (int)(bitCount / 8))
+                    return "CAF: float sample storage size is invalid";
+                int expectedPacket = nonInterleaved ? bytes : checked(bytes * chn);
+                if (bytesPerPacket != (uint)expectedPacket)
+                    return "CAF: LPCM bytes-per-packet does not match its format";
+                bool alignedHigh = (flags & AlignedHighFlag) != 0;
+
+                if (dataSize <= 0 || dataSize > Int32.MaxValue)
+                    return "CAF: PCM data is empty or too large for in-memory playback";
+				long frameBytes = (long)bytes * chn;
+                if (dataSize % frameBytes != 0)
+                    return "CAF: PCM data ends with a partial frame";
+                long frames = dataSize / frameBytes;
+                if (frames <= 0 || frames > (Int32.MaxValue / (chn * 2L)))
+                    return "CAF: decoded PCM is too large for in-memory playback";
+
+                int fallbackMask = DefaultChannelMask(chn);
+                int[] order = IdentityOrder(chn);
+                int layoutMask = fallbackMask;
+                if (chanOffset >= 0 && chanSize <= 4096)
+                    layoutMask = ChannelLayoutFromChan(ReadExact(fs, chanOffset, (int)chanSize), chn, fallbackMask, out order);
+
+                byte[] raw = ReadExact(fs, dataOffset, (int)dataSize);
+                byte[] output = new byte[checked((int)(frames * chn * 2))];
+                long planeBytes = frames * bytes;
+                int outPos = 0;
+                for (long frame = 0; frame < frames; frame++)
+                {
+                    for (int c = 0; c < chn; c++)
+                    {
+                        int srcC = order[c];
+                        long sampleIndex = nonInterleaved
+                            ? (srcC * planeBytes) + (frame * bytes)
+                            : ((frame * chn) + srcC) * bytes;
+                        double sample = ReadSample(raw, checked((int)sampleIndex), bytes,
+                                                  (int)bitCount, isFloat, isSigned, little, alignedHigh);
+                        short value;
+                        if (Double.IsNaN(sample) || Double.IsInfinity(sample)) value = 0;
+                        else if (sample >= 1.0) value = Int16.MaxValue;
+                        else if (sample <= -1.0) value = Int16.MinValue;
+                        else value = (short)Math.Max(Int16.MinValue, Math.Min(Int16.MaxValue, Math.Round(sample < 0 ? sample * 32768.0 : sample * 32767.0)));
+                        ushort u = unchecked((ushort)value);
+                        output[outPos++] = (byte)(u & 0xFF);
+                        output[outPos++] = (byte)(u >> 8);
+                    }
+                }
+
+                pcm = output;
+                channels = chn;
+                sampleRate = (int)Math.Round(hz);
+                channelMask = layoutMask;
+                return null;
+            }
+        }
+        catch (OutOfMemoryException)
+        {
+            pcm = null; channels = 0; sampleRate = 0; channelMask = 0;
+            return "CAF: PCM data is too large for in-memory playback";
+        }
+        catch (Exception ex)
+        {
+            pcm = null; channels = 0; sampleRate = 0; channelMask = 0;
+            return "CAF: " + ex.Message;
+        }
+    }
+}
+
 // ---- Managed audio decoders --------------------------
 public static class AudioDecoders
 {
@@ -1104,6 +1845,12 @@ public static class AudioDecoders
         catch (Exception ex) { pcm = null; channels = 0; sampleRate = 0; return ex.Message; }
     }
 
+    public static string DecodeCafPcm(string inPath, out byte[] pcm, out int channels, out int sampleRate, out int channelMask)
+    {
+        try { return CafPcmDecoder.Decode(inPath, out pcm, out channels, out sampleRate, out channelMask); }
+        catch (Exception ex) { pcm = null; channels = 0; sampleRate = 0; channelMask = 0; return "CAF: " + ex.Message; }
+    }
+
 }
 
 // Direct PCM playback for OGG Vorbis, supported AIFF/AIFF-C files, and IEEE-float WAVs.
@@ -1112,11 +1859,19 @@ public static class DirectPcmAudioEngine
 {
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Ansi)]
     private struct WaveFormat { public ushort wFormatTag, nChannels; public uint nSamplesPerSec, nAvgBytesPerSec; public ushort nBlockAlign, wBitsPerSample, cbSize; }
+	[StructLayout(LayoutKind.Sequential, Pack = 2)]
+    private struct WaveFormatExt
+    {
+        public ushort wFormatTag, nChannels; public uint nSamplesPerSec, nAvgBytesPerSec;
+        public ushort nBlockAlign, wBitsPerSample, cbSize, wValidBitsPerSample;
+        public uint dwChannelMask; public Guid SubFormat;
+    }
     [StructLayout(LayoutKind.Sequential)]
     private struct WaveHeader { public IntPtr lpData; public uint dwBufferLength, dwBytesRecorded; public UIntPtr dwUser; public uint dwFlags, dwLoops; public IntPtr lpNext; public UIntPtr reserved; }
     [StructLayout(LayoutKind.Sequential)]
     private struct MmTime { public uint wType; public uint u; public uint u2; }
     [DllImport("winmm.dll")] private static extern uint waveOutOpen(out IntPtr h, uint device, ref WaveFormat fmt, IntPtr callback, IntPtr instance, uint flags);
+	[DllImport("winmm.dll", EntryPoint = "waveOutOpen")] private static extern uint waveOutOpenExt(out IntPtr h, uint device, ref WaveFormatExt fmt, IntPtr callback, IntPtr instance, uint flags);
     [DllImport("winmm.dll")] private static extern uint waveOutPrepareHeader(IntPtr h, IntPtr header, uint size);
     [DllImport("winmm.dll")] private static extern uint waveOutUnprepareHeader(IntPtr h, IntPtr header, uint size);
     [DllImport("winmm.dll")] private static extern uint waveOutWrite(IntPtr h, IntPtr header, uint size);
@@ -1132,6 +1887,9 @@ public static class DirectPcmAudioEngine
     private static int channels, rate, blockAlign, startByte;
     private static bool opened, paused;
     private static readonly int HeaderSize = Marshal.SizeOf(typeof(WaveHeader));
+	private static readonly Guid PcmSubFormat = new Guid("00000001-0000-0010-8000-00aa00389b71");
+    // Describes what the last ALAC open actually sent to the device, e.g. "24-bit / 48000 Hz / 2 ch (bit-exact)".
+    public static string FormatNote = null;
     private static void Check(uint result, string operation) { if (result != 0) throw new InvalidOperationException(operation + " failed (MMRESULT " + result + ")"); }
     private static void Submit(int byteOffset)
     {
@@ -1141,16 +1899,32 @@ public static class DirectPcmAudioEngine
         Check(waveOutPrepareHeader(device, headerPtr, (uint)HeaderSize), "waveOutPrepareHeader");
         Check(waveOutWrite(device, headerPtr, (uint)HeaderSize), "waveOutWrite"); paused = false;
     }
-    private static void OpenPcm(byte[] data, int ch, int hz)
+    private static void OpenPcm(byte[] data, int ch, int hz) { OpenPcm(data, ch, hz, 16, 0); }
+    private static void OpenPcm(byte[] data, int ch, int hz, int bits, int channelMask)
     {
         Close();
         if (data == null || data.Length == 0) throw new InvalidOperationException("Decoder returned no PCM samples");
-        if (ch < 1 || ch > 2 || hz < 1) throw new InvalidOperationException("Unsupported PCM channel count or sample rate");
-        pcm = data; channels = ch; rate = hz; blockAlign = channels * 2; startByte = 0;
+        //if (ch < 1 || ch > 2 || hz < 1) throw new InvalidOperationException("Unsupported PCM channel count or sample rate");
+		if (ch < 1 || ch > 8 || hz < 1 || (bits != 16 && bits != 24 && bits != 32)) throw new InvalidOperationException("Unsupported PCM channel count, bit depth or sample rate");
+        pcm = data; channels = ch; rate = hz; blockAlign = channels * (bits / 8); startByte = 0;
         pcmPin = GCHandle.Alloc(pcm, GCHandleType.Pinned);
-        WaveFormat fmt = new WaveFormat(); fmt.wFormatTag = 1; fmt.nChannels = (ushort)channels; fmt.nSamplesPerSec = (uint)rate; fmt.wBitsPerSample = 16; fmt.nBlockAlign = (ushort)blockAlign; fmt.nAvgBytesPerSec = (uint)(rate * blockAlign); fmt.cbSize = 0;
-        try { Check(waveOutOpen(out device, 0xFFFFFFFF, ref fmt, IntPtr.Zero, IntPtr.Zero, 0), "waveOutOpen"); opened = true; headerPtr = Marshal.AllocHGlobal(HeaderSize); Submit(0); }
-        catch { Close(); throw; }
+		try
+		{
+			uint rc;
+			if (bits == 16 && ch <=2)
+			{
+				WaveFormat fmt = new WaveFormat(); fmt.wFormatTag = 1; fmt.nChannels = (ushort)channels; fmt.nSamplesPerSec = (uint)rate; fmt.wBitsPerSample = 16; fmt.nBlockAlign = (ushort)blockAlign; fmt.nAvgBytesPerSec = (uint)(rate * blockAlign); fmt.cbSize = 0;
+				rc = waveOutOpen(out device, 0xFFFFFFFF, ref fmt, IntPtr.Zero, IntPtr.Zero, 0);
+            }
+            else
+            {
+                WaveFormatExt fx = new WaveFormatExt(); fx.wFormatTag = 0xFFFE; fx.nChannels = (ushort)channels; fx.nSamplesPerSec = (uint)rate; fx.wBitsPerSample = (ushort)bits; fx.nBlockAlign = (ushort)blockAlign; fx.nAvgBytesPerSec = (uint)(rate * blockAlign);
+                fx.cbSize = 22; fx.wValidBitsPerSample = (ushort)bits; fx.dwChannelMask = (uint)channelMask; fx.SubFormat = PcmSubFormat;
+                rc = waveOutOpenExt(out device, 0xFFFFFFFF, ref fx, IntPtr.Zero, IntPtr.Zero, 0);
+            }
+            Check(rc, "waveOutOpen"); opened = true; headerPtr = Marshal.AllocHGlobal(HeaderSize); Submit(0);
+        }		
+		catch { Close(); throw; }
     }
     public static void Open(string path)
     {
@@ -1166,12 +1940,59 @@ public static class DirectPcmAudioEngine
         if (error != null) throw new InvalidOperationException("AIFF decoder: " + error);
         OpenPcm(data, ch, hz);
     }
+    public static void OpenCafPcm(string path)
+    {
+        byte[] data; int ch, hz, mask;
+        string error = AudioDecoders.DecodeCafPcm(path, out data, out ch, out hz, out mask);
+        if (error != null) throw new InvalidOperationException(error);
+        OpenPcm(data, ch, hz, 16, mask);
+    }
     public static bool OpenWavFloat(string path)
     {
         byte[] data; int ch, hz;
         if (!WavFloatConverter.TryDecodeToPcm(path, out data, out ch, out hz)) return false;
         OpenPcm(data, ch, hz);
         return true;
+    }
+    public static bool IsCafAac(string path)
+    {
+        return CafAacDemux.IsCafAac(path);
+    }
+    // Remuxes AAC-in-CAF to ADTS; returns null on success or an error message.
+    public static string CafAacToAdts(string path, string outPath)
+    {
+        return CafAacDemux.ExtractAdts(path, outPath);
+    }
+    public static bool IsAlacFile(string path)
+    {
+        return AlacDecoder.IsAlacContainer(path);
+    }
+    public static bool OpenAlac(string path)
+    {
+        byte[] data; int ch, hz, bits, mask;
+        FormatNote = null;
+        string error = AlacDecoder.DecodeNative(path, out data, out ch, out hz, out bits, out mask);
+        if (error != null)
+        {
+            if (error == "NOT_ALAC") return false;
+            throw new InvalidOperationException("ALAC decoder: " + error);
+        }
+        try
+        {
+            OpenPcm(data, ch, hz, bits, mask);
+            FormatNote = bits + "-bit / " + hz + " Hz / " + ch + " ch (bit-exact)";
+            return true;
+        }
+        catch (Exception)
+        {
+            if (bits == 16 && ch <= 2) throw;
+            data = null;
+            error = AlacDecoder.Decode(path, out data, out ch, out hz);
+            if (error != null) throw new InvalidOperationException("ALAC decoder: " + error);
+            OpenPcm(data, ch, hz);
+            FormatNote = "device rejected the exact format; playing 16-bit / " + hz + " Hz / " + ch + " ch (NOT bit-exact)";
+            return true;
+        }
     }
     public static void Play() { if (opened && paused) { Check(waveOutRestart(device), "waveOutRestart"); paused = false; } }
     public static void Pause() { if (opened && !paused) { Check(waveOutPause(device), "waveOutPause"); paused = true; } }
@@ -1183,11 +2004,11 @@ public static class DirectPcmAudioEngine
         if (headerPtr != IntPtr.Zero) { Marshal.FreeHGlobal(headerPtr); headerPtr = IntPtr.Zero; }
         if (pcmPin.IsAllocated) pcmPin.Free(); pcm = null;
     }
-    public static long GetDurationMilliseconds() { return pcm == null || rate == 0 ? 0 : (long)pcm.Length * 1000L / (rate * blockAlign); }
+    public static long GetDurationMilliseconds() { return pcm == null || rate == 0 ? 0 : (long)pcm.Length * 1000L / ((long)rate * blockAlign); }
     public static long GetPositionMilliseconds()
     {
         if (!opened) return 0; MmTime t = new MmTime(); t.wType = 4; Check(waveOutGetPosition(device, ref t, (uint)Marshal.SizeOf(typeof(MmTime))), "waveOutGetPosition");
-        long bytes = Math.Min((long)pcm.Length, (long)startByte + t.u); return bytes * 1000L / (rate * blockAlign);
+        long bytes = Math.Min((long)pcm.Length, (long)startByte + t.u); return bytes * 1000L / ((long)rate * blockAlign);
     }
     public static void SetPositionMilliseconds(long ms)
     {
@@ -1225,9 +2046,7 @@ internal static class AiffDecoder
         else { for (int j = 0; j < 8; j++) bits = (bits << 8) | b[o + j]; }
         DoubleBits value = new DoubleBits(); value.I = unchecked((long)bits); return value.D;
     }
-    private static uint BE32(byte[] b, int o) { return ((uint)b[o] << 24) | ((uint)b[o + 1] << 16) | ((uint)b[o + 2] << 8) | b[o + 3]; }
-    private static int BE16(byte[] b, int o) { return (b[o] << 8) | b[o + 1]; }
-    private static int LE16(byte[] b, int o) { return b[o] | (b[o + 1] << 8); }
+            private static int LE16(byte[] b, int o) { return b[o] | (b[o + 1] << 8); }
     private static short Clamp16(int v) { return (short)(v < -32768 ? -32768 : (v > 32767 ? 32767 : v)); }
     private static void Put16(byte[] dst, int index, short value)
     {
@@ -1269,7 +2088,8 @@ internal static class AiffDecoder
         if (packetsAvailable < 1) return "truncated AIFF-C ima4 packet data";
         // Apple-written ima4 files store the number of 34-byte PACKETS in COMM; other writers store the number of
         // sample frames. A packet count can never exceed the packets actually present, a sample count always does.
-        if (frames <= packetsAvailable) frames *= packetFrames;
+        if (frames == 0) frames = packetsAvailable * packetFrames;   // header never updated: use the data present
+        else if (frames <= packetsAvailable) frames *= packetFrames;
         long packetsWanted = (frames + packetFrames - 1) / packetFrames;
         long packetsPerChannel = Math.Min(packetsWanted, packetsAvailable);
         long decodableFrames = Math.Min(frames, packetsPerChannel * packetFrames);
@@ -1283,7 +2103,7 @@ internal static class AiffDecoder
             for (int ch = 0; ch < channels; ch++)
             {
                 int packetOffset = dataOff + (int)((packet * channels + ch) * packetBytes);
-                int header = BE16(f, packetOffset); int predictor = (short)(header & 0xFF80); int index = header & 0x7F;
+                int header = BinaryRead.BE16(f, packetOffset); int predictor = (short)(header & 0xFF80); int index = header & 0x7F;
                 if (index > 88) index = 88;
                 for (int j = 0; j < thisFrames; j++)
                 {
@@ -1298,6 +2118,13 @@ internal static class AiffDecoder
         return null;
     }
 
+    // Decodes a run of QuickTime IMA4 packets (34 bytes per channel, 64 frames each) that starts at offset 0 of data.
+    internal static string DecodeIma4Packets(byte[] data, int channels, out byte[] pcm)
+    {
+        string err = DecodeIma4(data, 0, data.Length, channels, 0, out pcm);
+        return err == null ? null : err.Replace("AIFF-C", "CAF");
+    }
+
     public static string Decode(string inPath, out byte[] pcm, out int channels, out int sampleRate)
     {
         pcm = null; channels = 0; sampleRate = 0;
@@ -1306,7 +2133,7 @@ internal static class AiffDecoder
         string form = Encoding.ASCII.GetString(f, 8, 4);
         bool aifc = form == "AIFC";
         if (!aifc && form != "AIFF") return "not an AIFF/AIFF-C file";
-        uint formLength = BE32(f, 4);
+        uint formLength = BinaryRead.BE32(f, 4);
         if (formLength < 4 || (long)formLength + 8 > f.Length) return "invalid or truncated AIFF FORM length";
         int formEnd = (int)(formLength + 8);
         int bits = 0, dataOff = -1, dataLen = 0;
@@ -1316,15 +2143,15 @@ internal static class AiffDecoder
         while (pos + 8 <= formEnd)
         {
             string id = Encoding.ASCII.GetString(f, pos, 4);
-            uint chunkLength = BE32(f, pos + 4);
+            uint chunkLength = BinaryRead.BE32(f, pos + 4);
             if (chunkLength > Int32.MaxValue) return "AIFF chunk is too large";
             int len = (int)chunkLength; int body = pos + 8;
             if (body > formEnd || len > formEnd - body) return "truncated AIFF chunk";
             if (id == "COMM")
             {
                 if (len < (aifc ? 23 : 18)) return "invalid AIFF COMM chunk";
-                channels = BE16(f, body); frames = BE32(f, body + 2); bits = BE16(f, body + 6);
-                int exp = BE16(f, body + 8); ulong mant = ((ulong)BE32(f, body + 10) << 32) | BE32(f, body + 14);
+                channels = BinaryRead.BE16(f, body); frames = BinaryRead.BE32(f, body + 2); bits = BinaryRead.BE16(f, body + 6);
+                int exp = BinaryRead.BE16(f, body + 8); ulong mant = ((ulong)BinaryRead.BE32(f, body + 10) << 32) | BinaryRead.BE32(f, body + 14);
                 if ((exp & 0x7FFF) == 0 || mant == 0) return "invalid AIFF sample rate";
                 bool negative = (exp & 0x8000) != 0; int unbiased = (exp & 0x7FFF) - 16383;
                 rate = mant * Math.Pow(2.0, unbiased - 63); if (negative) rate = -rate;
@@ -1343,24 +2170,25 @@ internal static class AiffDecoder
                 else
                 {
                     if (len != 4) return "invalid AIFF-C FVER chunk";
-                    if (BE32(f, body) != 0xA2805140u) return "unsupported AIFF-C format version";
+                    if (BinaryRead.BE32(f, body) != 0xA2805140u) return "unsupported AIFF-C format version";
                     fverFound = true;
                 }
             }
             else if (id == "SSND")
             {
                 if (len < 8) return "invalid AIFF SSND chunk";
-                uint offset = BE32(f, body);
+                uint offset = BinaryRead.BE32(f, body);
                 if (offset > (uint)(len - 8)) return "invalid AIFF sound-data offset";
                 dataOff = body + 8 + (int)offset; dataLen = len - 8 - (int)offset;
             }
             long next = (long)body + len + (len & 1);
-            if (next > formEnd) return "truncated AIFF chunk padding";
+            // The chunk body is already known to fit; tolerate a missing pad byte on the final chunk.
+            if (next > formEnd) next = formEnd;
             pos = (int)next;
         }
         if (!commFound || dataOff < 0) return "AIFF is missing COMM or SSND data";
         if (aifc && RequireFver && !fverFound) return "AIFF-C file is missing the required FVER chunk";
-        if (channels < 1 || channels > 2 || frames < 1 || rate < 1 || rate > 384000) return "unsupported AIFF layout (requires mono/stereo and a valid sample rate)";
+        if (channels < 1 || channels > 2 || frames < 0 || rate < 1 || rate > 384000) return "unsupported AIFF layout (requires mono/stereo and a valid sample rate)";
         sampleRate = (int)Math.Round(rate);
         if (sampleRate < 1) return "invalid AIFF sample rate";
         if (compression == "ima4") return DecodeIma4(f, dataOff, dataLen, channels, frames, out pcm);
@@ -1388,6 +2216,7 @@ internal static class AiffDecoder
         int bytesPerSample = (bits + 7) / 8;
         int containerBits = bytesPerSample * 8;
         long availableFrames = dataLen / (long)(bytesPerSample * channels);
+        if (frames == 0) frames = availableFrames;   // COMM frame count was never updated: derive from SSND
         long frameCount = Math.Min(frames, availableFrames);
         long outputBytes = frameCount * channels * 2;
         if (outputBytes <= 0 || outputBytes > Int32.MaxValue) return "AIFF PCM data is empty or too large for in-memory playback";
@@ -2271,6 +3100,2347 @@ internal static class VorbisDecoder
         return w;
     }
 }
+
+internal class AlacBits
+{
+    private byte[] d;
+    private int end;
+    public long Pos;                       // absolute bit position
+    public AlacBits(byte[] data, int startByte, int length)
+    {
+        d = data; Pos = (long)startByte * 8; end = startByte + length;
+    }
+    public AlacBits Fork(long pos)
+    {
+        AlacBits b = new AlacBits(d, 0, end);
+        b.Pos = pos;
+        return b;
+    }
+    public int EndBytes { get { return end; } }
+    public bool Overrun { get { return Pos < 0 || Pos > (long)end * 8; } }
+    public uint Read(int n)
+    {
+        if (n <= 0) return 0;
+        if (n > 32) throw new ArgumentOutOfRangeException("n", "Read supports at most 32 bits; use Read64 for wider values.");
+        if (Pos < 0) throw new InvalidOperationException("ALAC bit position is negative.");
+        int bi = (int)(Pos >> 3);
+        int off = (int)(Pos & 7);
+        ulong acc;
+        if (bi + 5 <= end)
+            acc = ((ulong)d[bi] << 32) | ((ulong)d[bi + 1] << 24) | ((ulong)d[bi + 2] << 16) | ((ulong)d[bi + 3] << 8) | d[bi + 4];
+        else
+        {
+            acc = 0;
+            for (int i = 0; i < 5; i++) { int idx = bi + i; acc = (acc << 8) | (idx >= 0 && idx < end ? (ulong)d[idx] : 0UL); }
+        }
+        uint r = (uint)((acc >> (40 - off - n)) & ((1UL << n) - 1UL));
+        Pos += n;
+        return r;
+    }
+    // 64-bit read for the 33-bit coded residual width used by 32-bit stereo ALAC.
+    public ulong Read64(int n)
+    {
+        if (n <= 0) return 0;
+        if (n > 33) throw new ArgumentOutOfRangeException("n", "ALAC coded residual reads are limited to 33 bits.");
+        if (Pos < 0) throw new InvalidOperationException("ALAC bit position is negative.");
+        int bi = (int)(Pos >> 3);
+        int off = (int)(Pos & 7);
+        ulong acc = 0;
+        for (int i = 0; i < 5; i++)
+        {
+            int idx = bi + i;
+            acc = (acc << 8) | (idx >= 0 && idx < end ? (ulong)d[idx] : 0UL);
+        }
+        ulong r = (acc >> (40 - off - n)) & ((1UL << n) - 1UL);
+        Pos += n;
+        return r;
+    }
+    // A look-ahead may reach the packet boundary. Return the available high bits
+    // and zero-pad the remainder without advancing Pos or treating look-ahead as
+    // consumed data. Actual reads/skips still set Overrun through Pos.
+    public uint Peek(int n)
+    {
+        if (n <= 0) return 0;
+        if (n > 32) throw new ArgumentOutOfRangeException("n", "Peek supports at most 32 bits.");
+        if (Pos < 0 || Pos >= (long)end * 8) return 0;
+        long remaining = (long)end * 8 - Pos;
+        int available = (int)Math.Min((long)n, remaining);
+        uint value = Read(available);
+        Pos -= available;
+        return available == n ? value : (uint)(value << (n - available));
+    }
+    public int ReadBit()
+    {
+        int bi = (int)(Pos >> 3);
+        int v = bi < end ? ((d[bi] >> (7 - (int)(Pos & 7))) & 1) : 0;
+        Pos++;
+        return v;
+    }
+    public void Skip(long n) { Pos += n; }
+    public void Align() { Pos = (Pos + 7) & ~7L; }
+}
+
+internal class AlacCfg
+{
+    public int FrameLength, BitDepth, Pb, Mb, Kb, Channels, MaxRun, SampleRate;
+	public bool StrictRice;
+}
+
+internal class AlacTrack
+{
+    public byte[] Cookie;                  // 24-byte ALACSpecificConfig
+    public int LayoutTag;                  // optional Apple/Core Audio channel layout tag; 0 = absent
+    public int Channels, SampleRate;       // from the container (fallbacks only)
+    public bool IsCaf;                     // CAF packets are decoded strictly; no silent concealment
+    public bool HasPacketTable;            // CAF pakt metadata is present
+    public long ValidFrames, PrimingFrames, RemainderFrames;
+    // Simple MP4 edit-list trim (media_time and segment duration converted to PCM frames).
+    public bool HasMp4Edit;
+    public long Mp4PrimingFrames, Mp4ValidFrames;
+    public long Mp4TailTolerance;          // frames per movie-timescale tick: precision of the elst duration
+    public List<long> Offsets = new List<long>();
+    public List<int> Sizes = new List<int>();
+    public List<int> PacketFrameCounts = new List<int>();
+	public int[] ChannelRoles;
+}
+
+internal class AlacWork
+{
+    public int[] U, V, Pred, Shift;
+    public int[][] Chan;
+}
+
+internal class AlacWork64
+{
+    public long[] U, V, Pred, Shift;
+    public long[][] Chan;
+}
+
+internal static class AlacDecoder
+{
+    private const int ID_SCE = 0, ID_CPE = 1, ID_LFE = 3, ID_DSE = 4, ID_FIL = 6, ID_END = 7;
+
+    // ---- byte helpers ----
+            private static long BE64(byte[] b, int o) { return ((long)BinaryRead.BE32(b, o) << 32) | (long)BinaryRead.BE32(b, o + 4); }
+    
+	private static bool Header(byte[] f, int pos, int end, out string type, out int body, out int next)
+	{
+		type = null;
+		body = 0;
+		next = 0;
+
+		if (f == null || pos < 0 || end < pos || end > f.Length || (long)end - pos < 8)
+			return false;
+
+		long size = BinaryRead.BE32(f, pos);
+		type = BinaryRead.Tag(f, pos + 4);
+
+		int hdr = 8;
+
+		if (size == 1)
+		{
+			if ((long)end - pos < 16)
+				return false;
+
+			size = BE64(f, pos + 8);
+			hdr = 16;
+		}
+		else if (size == 0)
+		{
+			size = (long)end - pos;
+		}
+
+		if (size < hdr || size > (long)end - pos)
+			return false;
+
+		body = pos + hdr;
+		next = checked((int)(pos + size));
+
+		return true;
+	}
+
+    private static List<int[]> Children(byte[] f, int s, int e, string type)
+    {
+        List<int[]> list = new List<int[]>();
+        int pos = s;
+        while (pos + 8 <= e)
+        {
+            string t; int body, next;
+            if (!Header(f, pos, e, out t, out body, out next)) break;
+            if (t == type) list.Add(new int[] { body, next });
+            if (next <= pos) break;
+            pos = next;
+        }
+        return list;
+    }
+
+    // QuickTime can write a zlib-compressed movie header: moov { cmov { dcom 'zlib', cmvd { uint32 size, zlib stream } } }.
+    // Returns the decompressed 'moov' atom, the input unchanged when it is not compressed, or null when corrupt/unsupported.
+    private static byte[] ExpandCompressedMoov(byte[] moov)
+    {
+        int hdr = BinaryRead.BE32(moov, 0) == 1 ? 16 : 8;
+        int cS, cE, dS, dE, vS, vE;
+        if (!First(moov, hdr, moov.Length, "cmov", out cS, out cE)) return moov;
+        if (!First(moov, cS, cE, "dcom", out dS, out dE) || dE - dS < 4 || BinaryRead.Tag(moov, dS) != "zlib") return null;
+        if (!First(moov, cS, cE, "cmvd", out vS, out vE) || vE - vS < 6) return null;
+        uint usz = BinaryRead.BE32(moov, vS);
+        if (usz < 16 || usz > 512u * 1024 * 1024) return null;
+        byte[] outp = new byte[usz];
+        try
+        {
+            // zlib stream = 2-byte header + raw deflate data + Adler-32; skip the header, the trailer is ignored.
+            int zs = vS + 4 + 2;
+            using (MemoryStream ms = new MemoryStream(moov, zs, vE - zs))
+            using (System.IO.Compression.DeflateStream z = new System.IO.Compression.DeflateStream(ms, System.IO.Compression.CompressionMode.Decompress))
+            {
+                int got = 0;
+                while (got < outp.Length)
+                {
+                    int r = z.Read(outp, got, outp.Length - got);
+                    if (r <= 0) break;
+                    got += r;
+                }
+                if (got != outp.Length) return null;
+            }
+        }
+        catch (InvalidDataException) { return null; }
+        if (BinaryRead.Tag(outp, 4) != "moov" || BinaryRead.BE32(outp, 0) == 1) return null;
+        return outp;
+    }
+
+    private static bool First(byte[] f, int s, int e, string type, out int bs, out int be)
+    {
+        List<int[]> l = Children(f, s, e, type);
+        if (l.Count == 0) { bs = 0; be = 0; return false; }
+        bs = l[0][0]; be = l[0][1];
+        return true;
+    }
+
+    // Finds the 24-byte ALAC config inside a run of atoms: ... 'alac'(size>=36) { version/flags, config } ...
+    // It may sit directly in the sample entry, inside a QuickTime 'wave' atom, or in a CAF 'kuki' chunk.
+    private static int FindCookie(byte[] f, int s, int e, int depth)
+    {
+        int pos = s;
+        while (pos + 8 <= e)
+        {
+            string t; int body, next;
+            if (!Header(f, pos, e, out t, out body, out next)) break;
+            if (t == "alac" && next - body >= 28) return body + 4;
+            if (depth < 4 && (t == "wave" || t == "kuki")) { int r = FindCookie(f, body, next, depth + 1); if (r >= 0) return r; }
+            if (next <= pos) break;
+            pos = next;
+        }
+        return -1;
+    }
+	
+	private static string ExtractCafCookie(
+		byte[] kuki, out byte[] cookie, out int layoutTag)
+	{
+		cookie = null;
+		layoutTag = 0;
+
+		if (kuki == null || kuki.Length == 0)
+			return "ALAC: CAF has no usable magic cookie";
+
+		// Raw 24-byte ALACSpecificConfig.
+		if (kuki.Length == 24)
+		{
+			cookie = new byte[24];
+			Array.Copy(kuki, 0, cookie, 0, 24);
+			return null;
+		}
+
+		// Raw configuration followed by a 24-byte channel-layout atom.
+		if (kuki.Length == 48 &&
+			BinaryRead.BE32(kuki, 24) == 24 &&
+			BinaryRead.Tag(kuki, 28) == "chan" &&
+			BinaryRead.BE32(kuki, 32) == 0)
+		{
+			cookie = new byte[24];
+			Array.Copy(kuki, 0, cookie, 0, 24);
+			layoutTag = unchecked((int)BinaryRead.BE32(kuki, 36));
+			return null;
+		}
+
+		// Otherwise, parse the payload as a sequence of atoms.
+		int pos = 0;
+		bool foundAlac = false;
+
+		while (pos < kuki.Length)
+		{
+			if (kuki.Length - pos < 8)
+				return "ALAC: truncated CAF magic-cookie atom header";
+
+			ulong atomSize = BinaryRead.BE32(kuki, pos);
+			int headerSize = 8;
+
+			if (atomSize == 1)
+			{
+				if (kuki.Length - pos < 16)
+					return "ALAC: truncated CAF extended atom header";
+
+				long extendedSize = BE64(kuki, pos + 8);
+				if (extendedSize < 16)
+					return "ALAC: invalid CAF extended atom size";
+
+				atomSize = (ulong)extendedSize;
+				headerSize = 16;
+			}
+			else if (atomSize == 0)
+			{
+				atomSize = (ulong)(kuki.Length - pos);
+			}
+
+			if (atomSize < (ulong)headerSize ||
+				atomSize > (ulong)(kuki.Length - pos))
+				return "ALAC: invalid CAF magic-cookie atom size";
+
+			int body = pos + headerSize;
+			int atomEnd = pos + (int)atomSize;
+			string type = BinaryRead.Tag(kuki, pos + 4);
+
+			if (type == "alac")
+			{
+				// ALAC atom payload: 4-byte version/flags + 24-byte config.
+				if (atomEnd - body != 28)
+					return "ALAC: invalid CAF ALAC atom size";
+
+				if (foundAlac)
+					return "ALAC: duplicate CAF ALAC configuration atom";
+
+				if (BinaryRead.BE32(kuki, body) != 0)
+					return "ALAC: unsupported CAF ALAC atom version or flags";
+
+				cookie = new byte[24];
+				Array.Copy(kuki, body + 4, cookie, 0, 24);
+				foundAlac = true;
+			}
+
+			pos = atomEnd;
+		}
+
+		if (!foundAlac)
+			return "ALAC: CAF has no usable magic cookie";
+
+		return null;
+	}
+
+    // Reads the optional 24-byte ALAC channel-layout record immediately after
+    // ALACSpecificConfig. Unknown or malformed optional metadata is ignored so
+    // files that previously used the baseline channel ordering remain unchanged.
+    private static int CookieLayoutTag(byte[] f, int cookiePos, int availableEnd)
+    {
+        int p = cookiePos + 24;
+        if (p < cookiePos || p + 24 > availableEnd) return 0;
+        if (BinaryRead.BE32(f, p) != 24 || BinaryRead.Tag(f, p + 4) != "chan" || BinaryRead.BE32(f, p + 8) != 0) return 0;
+        return unchecked((int)BinaryRead.BE32(f, p + 12));
+    }
+
+    // MP4 'chan' sample-entry atom and CAF 'chan' chunk share the
+    // AudioChannelLayout payload: version/flags, layout tag, bitmap, count.
+    private static int ContainerLayoutTag(byte[] f, int body, int end)
+    {
+        if (body < 0 || end - body < 12 || body + 12 > end) return 0;
+        if (BinaryRead.BE32(f, body) != 0) return 0; // MP4 chan atom: version 0, flags 0
+        return unchecked((int)BinaryRead.BE32(f, body + 4));
+    }
+
+    // CAF chan chunks use CAFChannelLayout directly: layoutTag, bitmap,
+    // description count. Unlike the MP4 atom, there is no version/flags word.
+    private static int CafLayoutTag(byte[] f)
+    {
+        if (f == null || f.Length < 12) return 0;
+        return unchecked((int)BinaryRead.BE32(f, 0));
+    }
+
+    private static byte[] ReadAt(FileStream fs, long pos, long len)
+    {
+        if (pos < 0 || len < 0 || len > int.MaxValue || pos > fs.Length - len)
+            throw new EndOfStreamException("truncated or invalid container range");
+        byte[] b = new byte[(int)len];
+        fs.Position = pos;
+        int got = 0;
+        while (got < b.Length) { int c = fs.Read(b, got, b.Length - got); if (c <= 0) break; got += c; }
+        if (got != b.Length) throw new EndOfStreamException("truncated container data");
+        return b;
+    }
+
+    // Reads the media/movie timescale and a conservative, common MP4 edit list:
+    // one media edit, optionally preceded by one empty edit. Unsupported edit
+    // lists are ignored so existing packet playback remains unchanged.
+    private static uint Mp4Timescale(byte[] f, int boxStart, int boxEnd, string type)
+    {
+        int s, e;
+        if (!First(f, boxStart, boxEnd, type, out s, out e) || e - s < 16) return 0;
+        byte version = f[s];
+        int offset = version == 0 ? 12 : (version == 1 ? 20 : -1);
+        if (offset < 0 || e - s < offset + 4) return 0;
+        return BinaryRead.BE32(f, s + offset);
+    }
+
+    private static bool ReadSimpleMp4Edit(byte[] f, int trakStart, int trakEnd,
+        uint movieTimescale, uint trackTimescale, int sampleRate,
+        out long primingFrames, out long validFrames)
+    {
+        primingFrames = 0;
+        validFrames = 0;
+        if (movieTimescale == 0 || trackTimescale == 0 || sampleRate <= 0) return false;
+
+        int edtsS, edtsE, elstS, elstE;
+        if (!First(f, trakStart, trakEnd, "edts", out edtsS, out edtsE) ||
+            !First(f, edtsS, edtsE, "elst", out elstS, out elstE) ||
+            elstE - elstS < 8) return false;
+
+        byte version = f[elstS];
+        if (version != 0 && version != 1) return false;
+        uint count = BinaryRead.BE32(f, elstS + 4);
+        if (count < 1 || count > 2) return false;
+        int entrySize = version == 0 ? 12 : 20;
+        if ((long)elstS + 8L + (long)count * entrySize > elstE) return false;
+
+        ulong mediaDuration = 0;
+        long mediaTime = -1;
+        bool foundMedia = false;
+        for (int i = 0; i < count; i++)
+        {
+            int p = elstS + 8 + i * entrySize;
+            ulong duration = version == 0 ? BinaryRead.BE32(f, p) : (ulong)BE64(f, p);
+            long time = version == 0 ? unchecked((int)BinaryRead.BE32(f, p + 4)) : BE64(f, p + 8);
+            int ratePos = p + (version == 0 ? 8 : 16);
+            int rateInteger = (short)BinaryRead.BE16(f, ratePos);
+            int rateFraction = (short)BinaryRead.BE16(f, ratePos + 2);
+            if (rateInteger != 1 || rateFraction != 0) return false;
+
+            if (time == -1)
+            {
+                // Accept one leading empty edit. Its silence is not synthesized;
+                // the existing player remains a media-only PCM playback path.
+                if (foundMedia || i != 0) return false;
+                continue;
+            }
+            if (time < 0 || foundMedia) return false;
+            foundMedia = true;
+            mediaTime = time;
+            mediaDuration = duration;
+        }
+
+        if (!foundMedia || mediaDuration == 0 || mediaTime < 0) return false;
+        try
+        {
+            decimal start = (decimal)mediaTime * sampleRate / trackTimescale;
+            decimal valid = (decimal)mediaDuration * sampleRate / movieTimescale;
+            primingFrames = (long)decimal.Round(start, 0, MidpointRounding.AwayFromZero);
+            validFrames = (long)decimal.Round(valid, 0, MidpointRounding.AwayFromZero);
+            return primingFrames >= 0 && validFrames > 0;
+        }
+        catch { primingFrames = 0; validFrames = 0; return false; }
+    }
+
+    // ---- MP4 / M4A / MOV (including fragmented files) ----
+    private static string ParseMp4(FileStream fs, out AlacTrack tr)
+    {
+        tr = null;
+        long len = fs.Length, pos = 0;
+        byte[] moov = null;
+        List<byte[]> moofs = new List<byte[]>();
+        List<long> moofPos = new List<long>();
+        byte[] h = new byte[16];
+		bool oversizedMoof = false;
+        while (pos + 8 <= len)
+        {
+            fs.Position = pos;
+            if (fs.Read(h, 0, 8) != 8) break;
+            long size = BinaryRead.BE32(h, 0);
+            string type = BinaryRead.Tag(h, 4);
+            int hdr = 8;
+            if (size == 1)
+            {
+                if (fs.Read(h, 8, 8) != 8) break;
+                size = BE64(h, 8); hdr = 16;
+            }
+            else if (size == 0) size = len - pos;
+            if (size < hdr) break;
+            if (pos + size > len) size = len - pos;
+            if (type == "moov")
+            {
+                if (size > 512L * 1024 * 1024) return "NOT_ALAC";
+                moov = ReadAt(fs, pos, size);
+            }
+            else if (type == "moof")
+            {
+                if (size >= 64L * 1024 * 1024) 
+				{
+					oversizedMoof = true;
+				}
+				else
+				{
+					moofs.Add(ReadAt(fs, pos, size)); moofPos.Add(pos);
+				}
+				
+            }
+            pos += size;
+        }
+        if (moov == null) return "NOT_ALAC";
+        moov = ExpandCompressedMoov(moov);
+        if (moov == null) return "ALAC: corrupt or unsupported compressed movie header (cmov)";
+		if (oversizedMoof) return "ALAC: fragmented MP4 moof exceeds the 64 MiB limit";
+        byte[] f = moov;
+        uint movieTimescale = Mp4Timescale(f, 8, f.Length, "mvhd");
+
+        int stblS = 0, stblE = 0; 
+		uint trackId = 0;
+		bool trackIdKnown = false;
+        AlacTrack t = null;
+        foreach (int[] trak in Children(f, 8, f.Length, "trak"))
+        {
+            int mdS, mdE, mnS, mnE, sbS, sbE, sdS, sdE, tkS, tkE;
+            if (!First(f, trak[0], trak[1], "mdia", out mdS, out mdE)) continue;
+            if (!First(f, mdS, mdE, "minf", out mnS, out mnE)) continue;
+            if (!First(f, mnS, mnE, "stbl", out sbS, out sbE)) continue;
+            if (!First(f, sbS, sbE, "stsd", out sdS, out sdE)) continue;
+            // stsd: version/flags(4) entry_count(4) then the sample entries
+            string et; int eb, en;
+            if (!Header(f, sdS + 8, sdE, out et, out eb, out en)) continue;
+            if (et != "alac") continue;
+            // AudioSampleEntry: 6 reserved + dref(2) + version(2) revision(2) vendor(4) channels(2) size(2) id(2) pkt(2) rate(4)
+            if (eb + 28 > en) continue;
+            int ver = BinaryRead.BE16(f, eb + 8);
+            int childStart = eb + 28 + (ver == 1 ? 16 : (ver == 2 ? 36 : 0));
+            int ck = FindCookie(f, childStart, en, 0);
+            if (ck < 0 || ck + 24 > f.Length) continue;
+            t = new AlacTrack();
+            t.Cookie = new byte[24];
+            Array.Copy(f, ck, t.Cookie, 0, 24);
+            t.LayoutTag = CookieLayoutTag(f, ck, en);
+            if (t.LayoutTag == 0)
+            {
+                int chanS, chanE;
+                if (First(f, childStart, en, "chan", out chanS, out chanE))
+                    t.LayoutTag = ContainerLayoutTag(f, chanS, chanE);
+            }
+            if (ver < 2) { t.Channels = BinaryRead.BE16(f, eb + 16); t.SampleRate = (int)(BinaryRead.BE32(f, eb + 24) >> 16); }   // v2 layout differs; the cookie is authoritative
+            if (First(f, trak[0], trak[1], "tkhd", out tkS, out tkE))
+			{
+				if (tkE - tkS < 16)
+					return "ALAC: truncated tkhd";
+				byte tkhdVersion = f[tkS];
+				int trackIdOffset;
+				if (tkhdVersion == 0)
+					trackIdOffset = 12;
+				else if (tkhdVersion == 1)
+					trackIdOffset = 20;
+				else
+					return "ALAC: unsupported tkhd version";
+				if (tkE - tkS < trackIdOffset + 4)
+					return "ALAC: truncated tkhd track ID";
+				trackId = BinaryRead.BE32(f, tkS + trackIdOffset);
+				if (trackId == 0)
+					return "ALAC: invalid target track ID";
+				trackIdKnown = true;
+			}
+            // Apply only the common single-media-edit form. If metadata is
+            // absent or complex, leave the existing decode path untouched.
+            uint trackTimescale = Mp4Timescale(f, mdS, mdE, "mdhd");
+            int alacRate = (int)BinaryRead.BE32(t.Cookie, 20);
+            if (alacRate <= 0) alacRate = t.SampleRate;
+            long editPriming, editValid;
+            if (ReadSimpleMp4Edit(f, trak[0], trak[1], movieTimescale,
+                trackTimescale, alacRate, out editPriming, out editValid))
+            {
+                t.HasMp4Edit = true;
+                t.Mp4PrimingFrames = editPriming;
+                t.Mp4ValidFrames = editValid;
+                t.Mp4TailTolerance = ((long)alacRate + (long)movieTimescale - 1) / (long)movieTimescale;
+            }
+            stblS = sbS; stblE = sbE;
+            break;
+        }
+        if (t == null) return "NOT_ALAC";
+		if (!trackIdKnown)
+			return "ALAC: unable to determine target track ID";
+
+        // Fragmented MP4 may place default sample sizes in mvex/trex rather
+        // than tfhd. Keep one default per track because preceding traf boxes
+        // (including other tracks) determine the implicit base of later trafs.
+        Dictionary<uint, uint> trexDefaultSampleSizes = new Dictionary<uint, uint>();
+        foreach (int[] mvex in Children(f, 8, f.Length, "mvex"))
+        {
+            foreach (int[] trex in Children(f, mvex[0], mvex[1], "trex"))
+            {
+                int ts = trex[0];
+                if (trex[1] - ts < 24) continue; // full-box header + five uint32 fields
+                uint id = BinaryRead.BE32(f, ts + 4);
+				if (id == 0)
+					return "ALAC: invalid trex track ID";
+                uint sampleSize = BinaryRead.BE32(f, ts + 16);
+                trexDefaultSampleSizes[id] = sampleSize;
+            }
+        }
+
+        // ---- classic sample tables ----
+        int a, b;
+        if (First(f, stblS, stblE, "stsz", out a, out b) && b - a >= 12)
+        {
+            uint fixedSize = BinaryRead.BE32(f, a + 4);
+            int count = (int)BinaryRead.BE32(f, a + 8);
+            int scS, scE, coS, coE;
+            bool co64 = false;
+            bool haveSc = First(f, stblS, stblE, "stsc", out scS, out scE);
+            bool haveCo = First(f, stblS, stblE, "stco", out coS, out coE);
+            if (!haveCo) { haveCo = First(f, stblS, stblE, "co64", out coS, out coE); co64 = haveCo; }
+            if (count > 0 && haveSc && haveCo)
+            {
+                if (fixedSize == 0 && (long)a + 12 + 4L * count > b) return "ALAC: truncated stsz";
+                int scCount = (int)BinaryRead.BE32(f, scS + 4);
+                int chunks = (int)BinaryRead.BE32(f, coS + 4);
+                if (scCount < 1 || (long)scS + 8 + 12L * scCount > scE) return "ALAC: bad stsc";
+                if ((long)coS + 8 + (co64 ? 8L : 4L) * chunks > coE) return "ALAC: bad chunk table";
+                int sample = 0, scIdx = 0;
+                for (int chunk = 0; chunk < chunks && sample < count; chunk++)
+                {
+                    while (scIdx + 1 < scCount && (long)BinaryRead.BE32(f, scS + 8 + (scIdx + 1) * 12) <= chunk + 1) scIdx++;
+                    int perChunk = (int)BinaryRead.BE32(f, scS + 8 + scIdx * 12 + 4);
+                    long offset = co64 ? BE64(f, coS + 8 + chunk * 8) : (long)BinaryRead.BE32(f, coS + 8 + chunk * 4);
+                    for (int s = 0; s < perChunk && sample < count; s++, sample++)
+                    {
+                        long size = fixedSize != 0 ? fixedSize : (long)BinaryRead.BE32(f, a + 12 + sample * 4);
+                        if (size <= 0 || size > 16777216) return "ALAC: bad packet size";
+                        t.Offsets.Add(offset); t.Sizes.Add((int)size);
+                        offset += size;
+                    }
+                }
+            }
+        }
+
+        // ---- fragments ----
+        for (int m = 0; m < moofs.Count; m++)
+        {
+            byte[] mf = moofs[m];
+            long moofStart = moofPos[m];
+            long previousTrafDataEnd = moofStart;
+            bool previousTrafDataEndKnown = true;
+            int trafIndex = 0;
+            foreach (int[] traf in Children(mf, 8, mf.Length, "traf"))
+            {
+                int hs, he;
+                if (!First(mf, traf[0], traf[1], "tfhd", out hs, out he) || he - hs < 8)
+                {
+                    trafIndex++;
+                    continue;
+                }
+                int tflags = (int)(BinaryRead.BE32(mf, hs) & 0xFFFFFF);
+                uint thisTrackId = BinaryRead.BE32(mf, hs + 4);
+				if (thisTrackId == 0)
+					return "ALAC: invalid tfhd track ID";
+				bool isTargetTrack = thisTrackId == trackId;
+                int p = hs + 8;
+
+                long baseOff;
+                bool baseOffKnown;
+                if ((tflags & 0x1) != 0)
+                {
+                    if (p + 8 > he) return "ALAC: truncated tfhd base-data-offset";
+                    baseOff = BE64(mf, p); p += 8;
+                    baseOffKnown = true;
+                }
+                else if ((tflags & 0x020000) != 0 || trafIndex == 0)
+                {
+                    // default-base-is-moof, or the first traf's implicit base.
+                    baseOff = moofStart;
+                    baseOffKnown = true;
+                }
+                else
+                {
+                    // Without either tfhd base flag, later trafs inherit the
+                    // end of the preceding traf's media data, not moofStart.
+                    if (!previousTrafDataEndKnown && isTargetTrack)
+                        return "ALAC: cannot resolve implicit fragment data base";
+                    baseOff = previousTrafDataEnd;
+                    baseOffKnown = previousTrafDataEndKnown;
+                }
+
+                if ((tflags & 0x2) != 0) p += 4; // sample_description_index
+                if ((tflags & 0x8) != 0) p += 4; // default_sample_duration
+                uint defSize = 0;
+                uint trexSize;
+                if (trexDefaultSampleSizes.TryGetValue(thisTrackId, out trexSize)) defSize = trexSize;
+                if ((tflags & 0x10) != 0)
+                {
+                    if (p + 4 > he) return "ALAC: truncated tfhd default_sample_size";
+                    defSize = BinaryRead.BE32(mf, p); p += 4;
+                }
+                if ((tflags & 0x20) != 0) p += 4; // default_sample_flags
+                if (p > he) return "ALAC: truncated tfhd";
+
+                long cur = baseOff;
+                long trafDataEnd = baseOff;
+                bool trafDataEndKnown = baseOffKnown;
+                foreach (int[] trun in Children(mf, traf[0], traf[1], "trun"))
+                {
+                    bool runPositionKnown = trafDataEndKnown;
+                    int q = trun[0];
+                    if (trun[1] - q < 8) return "ALAC: truncated trun header";
+                    int rflags = (int)(BinaryRead.BE32(mf, q) & 0xFFFFFF);
+                    int cnt = (int)BinaryRead.BE32(mf, q + 4); q += 8;
+                    if ((rflags & 0x1) != 0)
+                    {
+                        if (q + 4 > trun[1]) return "ALAC: truncated trun data_offset";
+                        cur = baseOff + unchecked((int)BinaryRead.BE32(mf, q)); q += 4;
+                        runPositionKnown = baseOffKnown;
+                    }
+                    if ((rflags & 0x4) != 0) q += 4;
+                    if (q > trun[1]) return "ALAC: truncated trun flags";
+                    for (int i = 0; i < cnt; i++)
+                    {
+                        if ((rflags & 0x100) != 0) q += 4;
+                        long size = defSize;
+                        if ((rflags & 0x200) != 0)
+                        {
+                            if (q + 4 > trun[1]) return "ALAC: truncated trun sample size";
+                            size = BinaryRead.BE32(mf, q); q += 4;
+                        }
+                        if ((rflags & 0x400) != 0) q += 4;
+                        if ((rflags & 0x800) != 0) q += 4;
+                        if (q > trun[1]) return "ALAC: truncated trun sample fields";
+                        if (size <= 0 || size > 16777216)
+                        {
+                            if (isTargetTrack) return "ALAC: bad fragment packet size";
+                            runPositionKnown = false;
+                            continue;
+                        }
+                        if (isTargetTrack)
+                        {
+                            if (!runPositionKnown) return "ALAC: cannot resolve implicit fragment data base";
+                            t.Offsets.Add(cur); t.Sizes.Add((int)size);
+                        }
+                        if (runPositionKnown) cur += size;
+                    }
+                    trafDataEndKnown = runPositionKnown;
+                    if (trafDataEndKnown) trafDataEnd = cur;
+                }
+                previousTrafDataEnd = trafDataEnd;
+                previousTrafDataEndKnown = trafDataEndKnown;
+                trafIndex++;
+            }
+        }
+        if (t.Offsets.Count == 0) return "ALAC: no packets";
+        tr = t;
+        return null;
+    }
+
+    // ---- Core Audio Format (.caf) ----
+    // CAF packet-table integers are unsigned, most-significant-group-first base-128 values.
+    // At most ten bytes are needed for UInt64; reject truncation and overflow explicitly.
+    private static bool ReadCafVarInt(byte[] data, ref long pos, out ulong value)
+    {
+        value = 0;
+        if (data == null || pos < 0 || pos > data.Length) return false;
+        for (int count = 0; count < 10; count++)
+        {
+            if (pos >= data.Length) return false;
+            int b = data[(int)pos++];
+            if (value > (UInt64.MaxValue >> 7)) return false;
+            value = (value << 7) | (uint)(b & 0x7F);
+            if ((b & 0x80) == 0) return true;
+        }
+        return false; // ten continuation bytes cannot form a valid UInt64 varint
+    }
+
+    // ---- Core Audio Format (.caf), ALAC only ----
+    private static string ParseCaf(FileStream fs, out AlacTrack tr)
+    {
+        tr = null;
+        long len = fs.Length;
+        if (len < 8) return "ALAC: truncated CAF header";
+        byte[] fileHeader = ReadAt(fs, 0, 8);
+        if (BinaryRead.Tag(fileHeader, 0) != "caff" || BinaryRead.BE16(fileHeader, 4) != 1)
+            return "ALAC: unsupported or malformed CAF header";
+
+        AlacTrack t = new AlacTrack();
+        t.IsCaf = true;
+        bool sawDesc = false, sawData = false, sawPakt = false, sawKuki = false, sawChan = false;
+        uint bytesPerPacket = 0, framesPerPacket = 0;
+        byte[] kuki = null, pakt = null, chan = null;
+        long dataStart = -1, dataSize = 0;
+        long pos = 8;
+
+        // CAF requires desc immediately after the file header and exactly one data chunk.
+        if (len - pos < 12) return "ALAC: truncated CAF description chunk header";
+        byte[] firstHeader = ReadAt(fs, pos, 12);
+        if (BinaryRead.Tag(firstHeader, 0) != "desc") return "ALAC: CAF description chunk must be first";
+
+        while (pos < len)
+        {
+            if (len - pos < 12) return "ALAC: truncated CAF chunk header";
+            byte[] h = ReadAt(fs, pos, 12);
+            string type = BinaryRead.Tag(h, 0);
+            long size = BE64(h, 4);
+            long body = pos + 12;
+
+            if (size == -1)
+            {
+                // Only the final Audio Data chunk may have an unknown size.
+                if (type != "data") return "ALAC: invalid unknown-length CAF chunk";
+                size = len - body;
+            }
+            if (size < 0 || size > len - body)
+                return "ALAC: CAF chunk exceeds file bounds";
+
+            if (type == "desc")
+            {
+                if (sawDesc) return "ALAC: duplicate CAF description chunk";
+                if (pos != 8 || size != 32) return "ALAC: malformed CAF description";
+                byte[] d = ReadAt(fs, body, 32);
+                sawDesc = true;
+                if (BinaryRead.Tag(d, 8) != "alac") 
+					return "NOT_ALAC";
+				uint af = BinaryRead.BE32(d, 12);
+				if (af > 4)
+					return "ALAC: unsupported CAF ALAC format flags";
+
+                double sr = BitConverter.ToDouble(new byte[] { d[7], d[6], d[5], d[4], d[3], d[2], d[1], d[0] }, 0);
+                if (Double.IsNaN(sr) || Double.IsInfinity(sr) || sr < 1.0 || sr > 768000.0)
+                    return "ALAC: invalid CAF sample rate";
+                t.SampleRate = (int)Math.Round(sr);
+                bytesPerPacket = BinaryRead.BE32(d, 16);
+                framesPerPacket = BinaryRead.BE32(d, 20);
+                uint descChannels = BinaryRead.BE32(d, 24);
+                if (descChannels == 0 || descChannels > 8 || bytesPerPacket > 16777216 || framesPerPacket > 65536)
+                    return "ALAC: invalid CAF packet description";
+                t.Channels = (int)descChannels;
+                // mBitsPerChannel is intentionally not used for ALAC decoding; the cookie is authoritative.
+            }
+            else if (type == "kuki")
+            {
+                if (sawKuki) return "ALAC: duplicate CAF magic-cookie chunk";
+                if (size <= 0 || size >= 65536) return "ALAC: invalid CAF magic-cookie size";
+                kuki = ReadAt(fs, body, size);
+                sawKuki = true;
+            }
+            else if (type == "chan")
+            {
+                if (sawChan) return "ALAC: duplicate CAF channel-layout chunk";
+                if (size < 12 || size >= 65536) return "ALAC: invalid CAF channel-layout chunk";
+                chan = ReadAt(fs, body, size);
+                sawChan = true;
+            }
+            else if (type == "pakt")
+            {
+                if (sawPakt) return "ALAC: duplicate CAF packet-table chunk";
+                if (size < 24 || size >= 256L * 1024 * 1024)
+                    return "ALAC: invalid CAF packet-table size";
+                pakt = ReadAt(fs, body, size);
+                sawPakt = true;
+            }
+            else if (type == "data")
+            {
+                if (sawData) return "ALAC: duplicate CAF data chunk";
+                if (!sawDesc) return "ALAC: CAF data chunk precedes description";
+                if (size < 4) return "ALAC: truncated CAF data chunk edit count";
+				// mEditCount (first 4 bytes) is only an edit counter; the packets after it are valid at any value.
+                sawData = true;
+                dataStart = body + 4; // four-byte edit count precedes encoded packets
+                dataSize = size - 4;
+            }
+
+            pos = body + size;
+            if (type == "data" && BE64(h, 4) == -1 && pos != len)
+                return "ALAC: unknown-length CAF data chunk is not final";
+        }
+
+        if (!sawDesc || !sawData || dataStart < 0 || dataSize <= 0)
+            return "ALAC: incomplete CAF file";
+        if (kuki == null) return "ALAC: CAF has no magic cookie";
+
+		string cookieError = ExtractCafCookie(
+			kuki, out t.Cookie, out t.LayoutTag);
+
+		if (cookieError != null)
+			return cookieError;
+		if (chan != null)
+		{
+			string layoutError;
+			t.ChannelRoles = ResolveCafChannelLayout(
+				chan, t.Channels, out layoutError);
+
+			if (layoutError != null)
+				return "ALAC: " + layoutError;
+
+			if (t.LayoutTag == 0)
+				t.LayoutTag = CafLayoutTag(chan);
+		}
+		int cookieCh = t.Cookie[9];  
+		if (cookieCh < 1 || cookieCh > 8)
+			return "ALAC: cookie channel count (" + cookieCh + ") is out of range";
+		if (cookieCh != t.Channels)
+			return "ALAC: cookie channel count (" + cookieCh + ") disagrees with CAF desc (" + t.Channels + ")";
+
+        bool variablePackets = bytesPerPacket == 0 || framesPerPacket == 0;
+        if (variablePackets && !sawPakt)
+            return "ALAC: CAF variable packet layout requires a packet table";
+
+        long packets = 0, validFrames = -1, priming = 0, remainder = 0;
+        long p = 24;
+        if (sawPakt)
+        {
+            packets = BE64(pakt, 0);
+            validFrames = BE64(pakt, 8);
+            priming = unchecked((int)BinaryRead.BE32(pakt, 16));
+            remainder = unchecked((int)BinaryRead.BE32(pakt, 20));
+            if (validFrames <= 0 || priming < 0 || remainder < 0 || packets < 0 || packets > 10000000)
+                return "ALAC: invalid CAF packet-table frame counts";
+            if (validFrames > Int64.MaxValue - priming - remainder)
+                return "ALAC: CAF packet-table frame count overflow";
+        }
+
+        long off = dataStart;
+        long dataEnd = dataStart + dataSize;
+        if (!variablePackets)
+        {
+            // Constant bytes and frames per packet: pakt is optional and, when present, has no entries.
+            if (bytesPerPacket == 0 || framesPerPacket == 0 || dataSize % bytesPerPacket != 0)
+                return "ALAC: CAF constant packet layout is inconsistent with its description";
+            if (sawPakt && (packets != 0 || pakt.Length != 24))
+                return "ALAC: invalid CAF constant-rate packet table";
+            packets = dataSize / bytesPerPacket;
+            if (packets <= 0 || packets > 10000000)
+                return "ALAC: invalid CAF constant packet count";
+            if (framesPerPacket > 65536) return "ALAC: invalid CAF frames per packet";
+            for (long i = 0; i < packets; i++)
+            {
+                t.Offsets.Add(off);
+                t.Sizes.Add((int)bytesPerPacket);
+                t.PacketFrameCounts.Add((int)framesPerPacket);
+                off += bytesPerPacket;
+            }
+        }
+        else
+        {
+            if (packets <= 0) return "ALAC: invalid CAF variable packet count";
+            for (long i = 0; i < packets; i++)
+            {
+                ulong first;
+                if (!ReadCafVarInt(pakt, ref p, out first))
+                    return "ALAC: invalid or truncated CAF packet-table entry";
+
+                ulong packetSize;
+                ulong packetFrames;
+                if (bytesPerPacket == 0)
+                {
+                    packetSize = first;
+                    packetFrames = framesPerPacket;
+                    if (framesPerPacket == 0 && !ReadCafVarInt(pakt, ref p, out packetFrames))
+                        return "ALAC: truncated CAF packet frame-count entry";
+                }
+                else
+                {
+                    packetSize = bytesPerPacket;
+                    packetFrames = first;
+                }
+
+                if (packetSize == 0 || packetSize > 16777216 || packetFrames == 0 || packetFrames > 65536)
+                    return "ALAC: invalid CAF packet size or frame count";
+                if (off > dataEnd || packetSize > (ulong)(dataEnd - off))
+                    return "ALAC: CAF packet exceeds data chunk";
+                t.Offsets.Add(off);
+                t.Sizes.Add((int)packetSize);
+                t.PacketFrameCounts.Add((int)packetFrames);
+                off += (long)packetSize;
+            }
+            // Extra pakt bytes may be reserved/padding; the declared packet count controls valid entries.
+        }
+
+        if (off != dataEnd) return "ALAC: CAF packet sizes do not exactly cover the data chunk";
+        if (sawPakt)
+        {
+            t.HasPacketTable = true;
+            t.ValidFrames = validFrames;
+            t.PrimingFrames = priming;
+            t.RemainderFrames = remainder;
+        }
+        tr = t;
+        return null;
+    }
+
+    // ---- channel layouts (Apple's default ALAC element order -> stereo downmix gains) ----
+    // role codes: 0=L 1=R 2=C 3=LFE 4=Ls 5=Rs 6=Cs 7=Lc 8=Rc
+    private static readonly int[][] Roles = new int[][] {
+        new int[] { 2 },
+        new int[] { 0, 1 },
+        new int[] { 2, 0, 1 },
+        new int[] { 2, 0, 1, 6 },
+        new int[] { 2, 0, 1, 4, 5 },
+        new int[] { 2, 0, 1, 4, 5, 3 },
+        new int[] { 2, 0, 1, 4, 5, 6, 3 },
+        new int[] { 2, 7, 8, 0, 1, 4, 5, 3 }
+    };
+
+    // Windows speaker-position bits for each role (L R C LFE Ls Rs Cs Lc Rc)
+	private static int RoleBit(int role)
+	{
+		switch (role)
+		{
+			case 0:  return 0x00001; // FL
+			case 1:  return 0x00002; // FR
+			case 2:  return 0x00004; // FC
+			case 3:  return 0x00008; // LFE
+			case 4:  return 0x00010; // BL
+			case 5:  return 0x00020; // BR
+			case 6:  return 0x00100; // BC
+			case 7:  return 0x00040; // FLC
+			case 8:  return 0x00080; // FRC
+			case 9:  return 0x00200; // SL
+			case 10: return 0x00400; // SR
+			case 11: return 0x00800; // Top center
+			case 12: return 0x01000; // Top-front left
+			case 13: return 0x02000; // Top-front center
+			case 14: return 0x04000; // Top-front right
+			case 15: return 0x08000; // Top-back left
+			case 16: return 0x10000; // Top-back center
+			case 17: return 0x20000; // Top-back right
+			default:
+				throw new ArgumentOutOfRangeException(
+					"role", role, "Unsupported speaker role.");
+		}
+	}
+	
+	private static int CafChannelRole(uint label)
+	{
+		switch (label)
+		{
+			case 1:  return 0;  // Left
+			case 2:  return 1;  // Right
+			case 3:  return 2;  // Center
+			case 4:  return 3;  // LFE
+			case 5:  return 4;  // Left surround
+			case 6:  return 5;  // Right surround
+			case 7:  return 7;  // Left center
+			case 8:  return 8;  // Right center
+			case 9:  return 6;  // Center surround
+			case 10: return 9;  // Left surround direct / side left
+			case 11: return 10; // Right surround direct / side right
+			case 12: return 11; // Top-center surround
+			case 13: return 12; // Vertical-height left / top-front left
+			case 14: return 13; // Vertical-height center / top-front center
+			case 15: return 14; // Vertical-height right / top-front right
+			case 16: return 15; // Top-back left
+			case 17: return 16; // Top-back center
+			case 18: return 17; // Top-back right
+			case 33: return 4;  // Rear surround left
+			case 34: return 5;  // Rear surround right
+			case 44: return 6;  // Center surround direct
+			default: return -1;
+		}
+	}
+
+	private static int[] ResolveCafChannelLayout(
+		byte[] f, int channels, out string error)
+	{
+		error = null;
+
+		if (f == null || f.Length < 12 || channels < 1 || channels > 8)
+		{
+			error = "invalid CAF channel-layout chunk";
+			return null;
+		}
+
+		uint tag = BinaryRead.BE32(f, 0);
+		uint bitmap = BinaryRead.BE32(f, 4);
+		uint count = BinaryRead.BE32(f, 8);
+
+		if (count > (uint)((f.Length - 12) / 20) ||
+			f.Length != 12 + (long)count * 20)
+		
+		{
+			error = "truncated CAF channel descriptions";
+			return null;
+		}
+
+		if (tag != 0 && tag != 0x00010000)
+		{
+			int tagChannels = (int)(tag & 0xFFFF);
+			if (tagChannels != channels)
+			{
+				error = "CAF channel-layout tag channel count (" + tagChannels + ") disagrees with the ALAC channel count (" + channels + ")";
+				return null;				
+			}
+			int[] predefined = LayoutRoles(channels, unchecked((int)tag));
+
+			if (predefined != null)
+				return predefined;
+		}
+
+		// Resolve the Core Audio channel bitmap.
+		if (bitmap != 0)
+		{
+			List<int> roles = new List<int>();
+			bool[] seen = new bool[18];
+
+			for (int bit = 0; bit < 32; bit++)
+			{
+				if ((bitmap & (1u << bit)) == 0)
+					continue;
+
+				int role;
+
+				switch (bit)
+				{
+					case 0:  role = 0;  break; // Left
+					case 1:  role = 1;  break; // Right
+					case 2:  role = 2;  break; // Center
+					case 3:  role = 3;  break; // LFE
+					case 4:  role = 4;  break; // Left surround
+					case 5:  role = 5;  break; // Right surround
+					case 6:  role = 7;  break; // Left center
+					case 7:  role = 8;  break; // Right center
+					case 8:  role = 6;  break; // Center surround
+					case 9:  role = 9;  break; // Left surround direct
+					case 10: role = 10; break; // Right surround direct
+					case 11: role = 11; break; // Top-center surround
+					case 12: role = 12; break; // Vertical-height left
+					case 13: role = 13; break; // Vertical-height center
+					case 14: role = 14; break; // Vertical-height right
+					case 15: role = 15; break; // Top-back left
+					case 16: role = 16; break; // Top-back center
+					case 17: role = 17; break; // Top-back right
+
+					default:
+						error = "CAF channel bitmap contains unsupported speaker positions";
+						return null;
+				}
+				if (seen[role])
+				{
+					error = "CAF channel bitmap contains duplicate speaker positions";
+					return null;
+				}
+				
+				seen[role] = true;
+				roles.Add(role);
+
+			}
+
+			if (roles.Count != channels)
+			{
+				error = "CAF channel bitmap does not match the ALAC channel count";
+				return null;
+			}
+
+			return roles.ToArray();
+		}
+
+		// Resolve explicit channel descriptions.
+		if (count != 0)
+		{
+			if (count != (uint)channels)
+			{
+				error = "CAF channel-description count does not match the ALAC channel count";
+				return null;
+			}
+
+			int[] roles = new int[channels];
+			bool[] seen = new bool[18];
+
+			for (int i = 0; i < channels; i++)
+			{
+				int p = 12 + (i * 20);
+				uint label = BinaryRead.BE32(f, p);
+
+				int role = CafChannelRole(label);
+
+				if (role < 0)
+				{
+					error = "CAF contains an unsupported channel label: " + label;
+					return null;
+				}
+				
+				if (seen[role])
+				{
+					error = "CAF channel descriptions contain duplicate speaker positions";
+					return null;
+				}
+				
+				seen[role] = true;
+				roles[i] = role;
+			}
+
+			return roles;
+		}
+
+		// No usable layout metadata; retain the existing fallback.
+		// Unrecognised (but channel-count-consistent) layout tags fall back to the baseline ALAC order.
+
+		return null;
+	}
+
+    // Apple's documented ALAC cookie channel-layout tags. The role arrays are
+    // in encoded stream order; unknown tags deliberately fall back to baseline.
+    private static int[] LayoutRoles(int channels, int tag)
+    {
+        switch (unchecked((uint)tag))
+        {
+            case (100u << 16) | 1u: return channels == 1 ? new int[] { 2 } : null; // Mono
+            case (101u << 16) | 2u: return channels == 2 ? new int[] { 0, 1 } : null; // Stereo
+            case (113u << 16) | 3u: return channels == 3 ? new int[] { 2, 0, 1 } : null; // MPEG 3.0 B
+            case (116u << 16) | 4u: return channels == 4 ? new int[] { 2, 0, 1, 6 } : null; // MPEG 4.0 B
+            case (120u << 16) | 5u: return channels == 5 ? new int[] { 2, 0, 1, 4, 5 } : null; // MPEG 5.0 D
+            case (124u << 16) | 6u: return channels == 6 ? new int[] { 2, 0, 1, 4, 5, 3 } : null; // MPEG 5.1 D
+            case (142u << 16) | 7u: return channels == 7 ? new int[] { 2, 0, 1, 4, 5, 6, 3 } : null; // AAC 6.1
+            case (127u << 16) | 8u: return channels == 8 ? new int[] { 2, 7, 8, 0, 1, 4, 5, 3 } : null; // MPEG 7.1 B
+            default: return null;
+        }
+    }
+
+    // dwChannelMask for WAVEFORMATEXTENSIBLE. Public baseline API retained.
+    public static int ChannelMask(int channels)
+    {
+        if (channels == 1) return 0x4;
+        if (channels == 2) return 0x3;
+        int m = 0;
+        for (int i = 0; i < channels; i++) m |= RoleBit(Roles[channels - 1][i]);
+        return m;
+    }
+
+    private static int ChannelMask(int channels, int[] roles)
+    {
+        if (channels <= 2 || roles == null) return ChannelMask(channels);
+        int m = 0;
+        for (int i = 0; i < channels; i++) m |= RoleBit(roles[i]);
+        return m;
+    }
+
+    // Stream channel indices sorted into Windows channel order (ascending speaker bit).
+    private static int[] MakeOrder(int channels, int[] roles)
+    {
+        if (roles == null) roles = Roles[channels - 1];
+        int[] ord = new int[channels];
+        for (int i = 0; i < channels; i++) ord[i] = i;
+        for (int i = 1; i < channels; i++)
+        {
+            int v = ord[i], j = i - 1;
+            while (j >= 0 && RoleBit(roles[ord[j]]) > RoleBit(roles[v])) { ord[j + 1] = ord[j]; j--; }
+            ord[j + 1] = v;
+        }
+        return ord;
+    }
+
+    private static void MakeDownmix(
+		int channels, int[] roles,
+		out double[] gl, out double[] gr)
+	{
+		if (roles == null)
+			roles = Roles[channels - 1];
+
+		gl = new double[channels];
+		gr = new double[channels];
+
+		const double h = 0.70710678118654752;
+
+		double sl = 0, sr = 0;
+
+		for (int i = 0; i < channels; i++)
+		{
+			double l = 0, r = 0;
+
+			switch (roles[i])
+			{
+				case 0:  l = 1.0; break; // FL
+				case 1:  r = 1.0; break; // FR
+
+				case 2:  l = h; r = h; break; // FC
+
+				case 4:  // Back left
+				case 7:  // Front left of center
+				case 9:  // Side left
+				case 12: // Top-front left
+				case 15: // Top-back left
+					l = h;
+					break;
+
+				case 5:  // Back right
+				case 8:  // Front right of center
+				case 10: // Side right
+				case 14: // Top-front right
+				case 17: // Top-back right
+					r = h;
+					break;
+
+				case 6:  // Back center
+				case 11: // Top-center surround
+				case 16: // Top-back center
+					l = 0.5;
+					r = 0.5;
+					break;
+
+				case 13: // Top-front center
+					l = h;
+					r = h;
+					break;
+
+				case 3:  // LFE
+					break; // Deliberately dropped
+
+				default:
+					throw new InvalidDataException(
+						"Unsupported channel role in downmix: " + roles[i]);
+			}
+
+			gl[i] = l;
+			gr[i] = r;
+
+			sl += l;
+			sr += r;
+		}
+
+		// Prevent excessive gain when several channels contribute to one side.
+		double scale = 1.0 / Math.Max(1.0, Math.Max(sl, sr));
+
+		for (int i = 0; i < channels; i++)
+		{
+			gl[i] *= scale;
+			gr[i] *= scale;
+		}
+	}
+
+    // 16-bit PCM, mono/stereo (3-8 channels downmixed to stereo). Used as a fallback.
+    public static string Decode(string path, out byte[] pcm, out int channels, out int sampleRate)
+    {
+        int bits, mask;
+        return Run(path, false, out pcm, out channels, out sampleRate, out bits, out mask);
+    }
+
+    // Bit-exact rendition: the stream's own channels and bit depth. 16-bit -> 16, 20/24-bit -> packed 24-bit
+    // (20-bit left-justified), 32-bit -> 32. Channels are in Windows order; channelMask is for WAVEFORMATEXTENSIBLE.
+    public static string DecodeNative(string path, out byte[] pcm, out int channels, out int sampleRate, out int bitsPerSample, out int channelMask)
+    {
+        return Run(path, true, out pcm, out channels, out sampleRate, out bitsPerSample, out channelMask);
+    }
+
+    // ---- Lightweight container probe (library scans and playback routing) ----
+    // Reads only container headers: the CAF 'desc' chunk, or the MP4 'moov' track list.
+    // No sample tables or fragments are loaded. True only for a file whose audio is ALAC and,
+    // for MP4-family files, that has no video track. Results are cached per path/size/timestamp.
+    private static readonly Dictionary<string, bool> ProbeCache = new Dictionary<string, bool>();
+
+    public static bool IsAlacContainer(string path)
+    {
+        try
+        {
+            FileInfo fi = new FileInfo(path);
+            if (!fi.Exists || fi.Length < 16) return false;
+            string key = fi.FullName + "|" + fi.Length + "|" + fi.LastWriteTimeUtc.Ticks;
+            bool cached;
+            lock (ProbeCache) { if (ProbeCache.TryGetValue(key, out cached)) return cached; }
+            bool result;
+            using (FileStream fs = new FileStream(fi.FullName, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+            {
+                byte[] magic = ReadAt(fs, 0, 8);
+                result = (BinaryRead.Tag(magic, 0) == "caff") ? ProbeCafAlac(fs) : ProbeMp4Alac(fs);
+            }
+            lock (ProbeCache) { if (ProbeCache.Count > 4096) ProbeCache.Clear(); ProbeCache[key] = result; }
+            return result;
+        }
+        catch { return false; }
+    }
+
+    private static bool ProbeCafAlac(FileStream fs)
+    {
+        long len = fs.Length, pos = 8;
+        for (int guard = 0; guard < 64 && pos + 12 <= len; guard++)
+        {
+            byte[] ch = ReadAt(fs, pos, 12);
+            string type = BinaryRead.Tag(ch, 0);
+            long size = BE64(ch, 4);
+            if (type == "desc")
+            {
+                if (size < 32 || pos + 24 > len) return false;
+                byte[] d = ReadAt(fs, pos + 12, 12);
+                return BinaryRead.Tag(d, 8) == "alac";
+            }
+            if (size < 0 || size > len - pos - 12) return false;
+            pos += 12 + size;
+        }
+        return false;
+    }
+
+    private static bool ProbeMp4Alac(FileStream fs)
+    {
+        long len = fs.Length, pos = 0;
+        byte[] h = new byte[16];
+        byte[] moov = null;
+        int moovHdr = 8;
+        while (pos + 8 <= len)
+        {
+            fs.Position = pos;
+            if (fs.Read(h, 0, 8) != 8) break;
+            long size = BinaryRead.BE32(h, 0);
+            string type = BinaryRead.Tag(h, 4);
+            int hdr = 8;
+            if (size == 1)
+            {
+                if (fs.Read(h, 8, 8) != 8) break;
+                size = BE64(h, 8); hdr = 16;
+            }
+            else if (size == 0) size = len - pos;
+            if (size < hdr) break;
+            if (pos + size > len) size = len - pos;
+            if (type == "moov")
+            {
+                if (size > 64L * 1024 * 1024) return false;
+                moov = ReadAt(fs, pos, size);
+                moovHdr = hdr;
+                break;
+            }
+            pos += size;
+        }
+        if (moov == null) return false;
+        byte[] expanded = ExpandCompressedMoov(moov);
+        if (expanded == null) return false;
+        if (!object.ReferenceEquals(expanded, moov)) { moov = expanded; moovHdr = 8; }
+
+        bool alac = false;
+        foreach (int[] trak in Children(moov, moovHdr, moov.Length, "trak"))
+        {
+            int mdS, mdE, hdS, hdE, mnS, mnE, sbS, sbE, sdS, sdE;
+            if (!First(moov, trak[0], trak[1], "mdia", out mdS, out mdE)) continue;
+            // A video track means this is a video file; it stays with the video player.
+            if (First(moov, mdS, mdE, "hdlr", out hdS, out hdE) && hdE - hdS >= 12 && BinaryRead.Tag(moov, hdS + 8) == "vide")
+                return false;
+            if (alac) continue;
+            if (!First(moov, mdS, mdE, "minf", out mnS, out mnE)) continue;
+            if (!First(moov, mnS, mnE, "stbl", out sbS, out sbE)) continue;
+            if (!First(moov, sbS, sbE, "stsd", out sdS, out sdE)) continue;
+            string et; int eb, en;
+            if (Header(moov, sdS + 8, sdE, out et, out eb, out en) && et == "alac") alac = true;
+        }
+        return alac;
+    }
+
+    private static string Run(string path, bool exact, out byte[] pcm, out int channels, out int sampleRate, out int bits, out int mask)
+    {
+        pcm = null; channels = 0; sampleRate = 0; bits = 0; mask = 0;
+        try { return DecodeCore(path, exact, out pcm, out channels, out sampleRate, out bits, out mask); }
+        catch (OutOfMemoryException) { pcm = null; channels = 0; sampleRate = 0; bits = 0; mask = 0; return "decoded audio is too large for in-memory playback"; }
+        catch (EndOfStreamException) { pcm = null; channels = 0; sampleRate = 0; bits = 0; mask = 0; return "ALAC: truncated container data"; }
+        catch (Exception ex) { pcm = null; channels = 0; sampleRate = 0; bits = 0; mask = 0; return "ALAC: " + ex.Message; }
+    }
+
+    private static bool ReadPacket(FileStream fs, AlacTrack tr, int idx, ref byte[] pkt, out int size)
+    {
+        long offset = tr.Offsets[idx];
+        size = tr.Sizes[idx];
+        if (size <= 0 || offset < 0 || offset > fs.Length || size > fs.Length - offset)
+            return false;
+        if (size > pkt.Length) pkt = new byte[size];
+        fs.Position = offset;
+        int got = 0;
+        while (got < size)
+        {
+            int r = fs.Read(pkt, got, size - got);
+            if (r <= 0) break;
+            got += r;
+        }
+        return got == size;
+    }
+
+    private static string DecodeCore(string path, bool exact, out byte[] pcm, out int channels, out int sampleRate, out int bits, out int mask)
+    {
+        pcm = null; channels = 0; sampleRate = 0; bits = 0; mask = 0;
+        using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 65536))
+        {
+            if (fs.Length < 16) return "NOT_ALAC";
+            byte[] magic = ReadAt(fs, 0, 8);
+            AlacTrack tr;
+            string pe = (BinaryRead.Tag(magic, 0) == "caff") ? ParseCaf(fs, out tr) : ParseMp4(fs, out tr);
+            if (pe != null) return pe;
+            if (tr == null || tr.Cookie == null || tr.Offsets.Count == 0)
+                return "ALAC: no audio packets";
+
+            byte[] k = tr.Cookie;
+            AlacCfg c = new AlacCfg();
+			c.StrictRice = tr.IsCaf;
+            c.FrameLength = (int)BinaryRead.BE32(k, 0);
+            int compat = k[4];
+            c.BitDepth = k[5]; c.Pb = k[6]; c.Mb = k[7]; c.Kb = k[8];
+            c.Channels = k[9]; c.MaxRun = BinaryRead.BE16(k, 10);
+            c.SampleRate = (int)BinaryRead.BE32(k, 20);
+            if (c.SampleRate <= 0) c.SampleRate = tr.SampleRate;
+            if (c.Channels <= 0) c.Channels = tr.Channels;
+            if (compat != 0) return "unsupported ALAC version";
+            if (c.FrameLength < 1 || c.FrameLength > 65536) return "bad ALAC frame length";
+            if (c.BitDepth != 16 && c.BitDepth != 20 && c.BitDepth != 24 && c.BitDepth != 32) return "unsupported ALAC bit depth " + c.BitDepth;
+            if (c.Channels < 1 || c.Channels > 8) return "unsupported ALAC channel count " + c.Channels;
+            if (c.SampleRate < 1 || c.SampleRate > 768000) return "bad ALAC sample rate";
+            if (c.Kb < 1 || c.Kb > 30) return "bad ALAC parameters";
+
+            int outBits = exact ? (c.BitDepth == 16 ? 16 : (c.BitDepth == 32 ? 32 : 24)) : 16;
+            int outCh = exact ? c.Channels : (c.Channels == 1 ? 1 : 2);
+            int frameBytes = outCh * (outBits / 8);
+            int[] layoutRoles = tr.ChannelRoles != null
+				? tr.ChannelRoles
+				: LayoutRoles(c.Channels, tr.LayoutTag);
+            double[] gl = null, gr = null;
+            int[] order = null;
+            if (c.Channels > 2)
+            {
+                if (exact) order = MakeOrder(c.Channels, layoutRoles);
+                else MakeDownmix(c.Channels, layoutRoles, out gl, out gr);
+            }
+
+            int fl = c.FrameLength;
+            AlacWork w = null;
+            AlacWork64 w64 = null;
+            if (c.BitDepth == 32)
+            {
+                w64 = new AlacWork64();
+                w64.U = new long[fl]; w64.V = new long[fl]; w64.Pred = new long[fl]; w64.Shift = new long[fl * 2];
+                w64.Chan = new long[c.Channels][];
+                for (int i = 0; i < c.Channels; i++) w64.Chan[i] = new long[fl];
+            }
+            else
+            {
+                w = new AlacWork();
+                w.U = new int[fl]; w.V = new int[fl]; w.Pred = new int[fl]; w.Shift = new int[fl * 2];
+                w.Chan = new int[c.Channels][];
+                for (int i = 0; i < c.Channels; i++) w.Chan[i] = new int[fl];
+            }
+
+            byte[] outBuf = new byte[fl * frameBytes];
+            byte[] pkt = new byte[65536];
+            int n = tr.Offsets.Count;
+            if (n <= 0 || tr.Sizes.Count != n) return "ALAC: invalid packet index";
+            if (tr.IsCaf && tr.PacketFrameCounts.Count != n)
+                return "ALAC: CAF packet frame-count table is incomplete";
+
+            // Probe the final packet to determine its actual decoded frame count.
+            int lastFrames = fl;
+            {
+                int sz;
+                if (ReadPacket(fs, tr, n - 1, ref pkt, out sz))
+                {
+                    int fr;
+                    string probeError = (w64 != null)
+                        ? DecodePacket32(new AlacBits(pkt, 0, sz), c, w64, out fr)
+                        : DecodePacket(new AlacBits(pkt, 0, sz), c, w, out fr);
+                    if (probeError == null && fr > 0) lastFrames = fr;
+                    else if (tr.IsCaf) return probeError ?? "ALAC: invalid final CAF packet";
+                }
+                else if (tr.IsCaf) return "ALAC: CAF packet data is truncated";
+            }
+
+            if (tr.IsCaf && tr.HasPacketTable && tr.PacketFrameCounts.Count == n &&
+                lastFrames > 0 && lastFrames < tr.PacketFrameCounts[n - 1])
+            {
+                long tableSum = 0;
+                for (int i = 0; i < n; i++) tableSum += tr.PacketFrameCounts[i];
+                long newSum = tableSum - (tr.PacketFrameCounts[n - 1] - lastFrames);
+                tr.PacketFrameCounts[n - 1] = lastFrames;
+                long maxValid = newSum - tr.PrimingFrames;
+                if (maxValid > 0)
+                {
+                    if (tr.ValidFrames > maxValid) tr.ValidFrames = maxValid;
+                    tr.RemainderFrames = maxValid - tr.ValidFrames;
+                }
+            }
+
+            long decodedFrameLimit = ((long)(n - 1) * fl) + lastFrames;
+            if (tr.PacketFrameCounts.Count == n)
+            {
+                decodedFrameLimit = 0;
+                for (int i = 0; i < tr.PacketFrameCounts.Count; i++)
+                    decodedFrameLimit += tr.PacketFrameCounts[i];
+            }
+
+            long trimStart = tr.HasPacketTable ? tr.PrimingFrames : 0;
+            long trimEnd = tr.HasPacketTable ? tr.RemainderFrames : 0;
+            long expectedValid = tr.HasPacketTable ? tr.ValidFrames : -1;
+            if (tr.HasPacketTable)
+            {
+                if (trimStart > decodedFrameLimit || trimEnd > decodedFrameLimit - trimStart)
+                    return "ALAC: CAF priming/remainder frames exceed decoded duration";
+                if (expectedValid != decodedFrameLimit - trimStart - trimEnd)
+                    return "ALAC: CAF packet-table frame counts do not match decoded packet duration";
+            }
+            else if (tr.HasMp4Edit && tr.Mp4PrimingFrames <= decodedFrameLimit && tr.Mp4ValidFrames > 0)
+            {
+                // elst durations are stored in movie-timescale ticks (often 1/1000 s), so the
+                // valid length is only accurate to about one tick. Within that tolerance the
+                // sample table is authoritative and no real audio is trimmed off the end.
+                // A range that does not fit the decoded audio preserves the legacy output.
+                long avail = decodedFrameLimit - tr.Mp4PrimingFrames;
+                long valid = tr.Mp4ValidFrames;
+                long editDiff = valid - avail;
+                if (editDiff < 0) editDiff = -editDiff;
+                if (editDiff <= tr.Mp4TailTolerance) valid = avail;
+                if (valid > 0 && valid <= avail)
+                {
+                    trimStart = tr.Mp4PrimingFrames;
+                    expectedValid = valid;
+                    trimEnd = avail - valid;
+                }
+            }
+
+            long outputFrameLimit = (tr.HasPacketTable || (tr.HasMp4Edit && expectedValid > 0))
+                ? expectedValid : decodedFrameLimit;
+            if (outputFrameLimit <= 0 || outputFrameLimit > (Int32.MaxValue - 64L) / frameBytes)
+                return "decoded audio is too large for in-memory playback";
+            byte[] buf = new byte[checked((int)(outputFrameLimit * frameBytes))];
+            long wpos = 0, decodedFrames = 0;
+            int failures = 0;
+
+            for (int idx = 0; idx < n; idx++)
+            {
+                int size;
+                if (!ReadPacket(fs, tr, idx, ref pkt, out size))
+                {
+                    if (tr.IsCaf) return "ALAC: CAF packet data is truncated";
+                    break; // preserve existing MP4 partial-read behavior
+                }
+
+                int frames;
+                string err = (w64 != null)
+                    ? DecodePacket32(new AlacBits(pkt, 0, size), c, w64, out frames)
+                    : DecodePacket(new AlacBits(pkt, 0, size), c, w, out frames);
+                if (err != null)
+                {
+                    if (tr.IsCaf || wpos == 0) return err;
+                    if (++failures > 64) return err;
+                    frames = fl; // retain existing MP4 silence-concealment behavior
+                    Array.Clear(outBuf, 0, outBuf.Length);
+                }
+                else
+                {
+                    int nbytes;
+                    if (w64 != null)
+                    {
+                        nbytes = exact
+                            ? ConvertExact32(c, w64, frames, outBits, order, outBuf)
+                            : Convert32(c, w64, frames, outCh, gl, gr, outBuf);
+                    }
+                    else
+                    {
+                        nbytes = exact
+                            ? ConvertExact(c, w, frames, outBits, order, outBuf)
+                            : Convert(c, w, frames, outCh, gl, gr, outBuf);
+                    }
+                    if (nbytes != frames * frameBytes)
+                        return "ALAC: decoded packet byte count is inconsistent";
+                }
+
+                if (tr.PacketFrameCounts.Count == n && frames != tr.PacketFrameCounts[idx])
+                    return "ALAC: decoded packet frame count differs from CAF packet table";
+
+                long packetStart = decodedFrames;
+                long packetEnd = packetStart + frames;
+                long keepStart = Math.Max(packetStart, trimStart);
+                long keepEnd = Math.Min(packetEnd, decodedFrameLimit - trimEnd);
+                if (keepEnd > keepStart)
+                {
+                    int sourceOffset = checked((int)((keepStart - packetStart) * frameBytes));
+                    int copyBytes = checked((int)((keepEnd - keepStart) * frameBytes));
+                    if (wpos + copyBytes > buf.Length)
+                    {
+                        if (tr.IsCaf) return "ALAC: decoded CAF frames exceed expected output length";
+                        break;
+                    }
+                    Buffer.BlockCopy(outBuf, sourceOffset, buf, (int)wpos, copyBytes);
+                    wpos += copyBytes;
+                }
+                decodedFrames = packetEnd;
+            }
+
+            if (tr.IsCaf)
+            {
+                if (decodedFrames != decodedFrameLimit)
+                    return "ALAC: decoded CAF packet duration differs from packet table";
+                if (wpos != buf.Length)
+                    return "ALAC: decoded frame count differs from expected CAF output length";
+            }
+            else if (wpos < buf.Length)
+            {
+                Array.Resize(ref buf, (int)wpos);
+            }
+            if (wpos == 0) return "ALAC: no audio decoded";
+
+            pcm = buf;
+            channels = outCh;
+            sampleRate = c.SampleRate;
+            bits = outBits;
+            mask = (exact && c.Channels > 2) ? ChannelMask(c.Channels, layoutRoles) : (outCh == 1 ? 0x4 : 0x3);
+            return null;
+        }
+    }
+
+    // ---- 32-bit ALAC path: 64-bit predictor/residual intermediates ----
+    // A 32-bit stereo element uses a 33-bit coded residual width. Keep this path
+    // separate so the established 16/20/24-bit decoder remains unchanged.
+    private static long SignExtend64(long value, int bits)
+    {
+        int shift = 64 - bits;
+        return (value << shift) >> shift;
+    }
+
+    private static string DecodePacket32(AlacBits br, AlacCfg c, AlacWork64 w, out int frames)
+    {
+        frames = 0;
+        int ci = 0;
+        long[] mixU = w.U, mixV = w.V, pred = w.Pred, shiftBuf = w.Shift;
+        while (true)
+        {
+            if (br.Overrun || br.Pos + 3 > (long)brEndBytes(br) * 8) return "truncated ALAC packet";
+            int tag = (int)br.Read(3);
+            if (tag == ID_END) break;
+            if (tag == ID_FIL)
+            {
+                int cnt = (int)br.Read(4);
+                if (cnt == 15) cnt += (int)br.Read(8) - 1;
+                if (cnt < 0) return "bad ALAC fill length";
+                br.Skip(cnt * 8L);
+                if (br.Overrun) return "truncated ALAC fill element";
+                continue;
+            }
+            if (tag == ID_DSE)
+            {
+                br.Read(4);
+                int align = (int)br.Read(1);
+                int cnt = (int)br.Read(8);
+                if (cnt == 255) cnt += (int)br.Read(8);
+                if (align != 0) br.Align();
+                br.Skip(cnt * 8L);
+                if (br.Overrun) return "truncated ALAC data element";
+                continue;
+            }
+            if (tag != ID_SCE && tag != ID_LFE && tag != ID_CPE) return "unsupported ALAC element " + tag;
+
+            bool stereo = tag == ID_CPE;
+            int need = stereo ? 2 : 1;
+            if (ci + need > c.Channels) return "ALAC packet has more channels than declared";
+            br.Read(4);
+            if (br.Read(12) != 0) return "bad ALAC element header";
+            int hb = (int)br.Read(4);
+            int partial = hb >> 3;
+            int bytesShifted = (hb >> 1) & 3;
+            if (bytesShifted == 3) return "bad ALAC shift";
+            int escape = hb & 1;
+            int shift = bytesShifted * 8;
+            int chanBits = c.BitDepth - shift + (stereo ? 1 : 0);
+            if (chanBits < 1 || chanBits > 33) return "invalid 32-bit ALAC coded width";
+            int numSamples = c.FrameLength;
+            if (partial != 0)
+            {
+                long ns = ((long)br.Read(16) << 16) | br.Read(16);
+                if (ns < 1 || ns > c.FrameLength) return "bad ALAC partial frame length";
+                numSamples = (int)ns;
+            }
+
+            int mixBits = 0, mixRes = 0;
+            long shiftPos = -1;
+            if (escape == 0)
+            {
+                int modeU, denU, pbU, numU, modeV = 0, denV = 0, pbV = 0, numV = 0;
+                short[] coefU = new short[32], coefV = new short[32];
+                mixBits = (int)br.Read(8); mixRes = unchecked((sbyte)br.Read(8));
+                if (!stereo) { mixBits = 0; mixRes = 0; }
+                int h = (int)br.Read(8); modeU = h >> 4; denU = h & 15;
+                h = (int)br.Read(8); pbU = h >> 5; numU = h & 31;
+                for (int i = 0; i < numU; i++) coefU[i] = unchecked((short)br.Read(16));
+                if (stereo)
+                {
+                    h = (int)br.Read(8); modeV = h >> 4; denV = h & 15;
+                    h = (int)br.Read(8); pbV = h >> 5; numV = h & 31;
+                    for (int i = 0; i < numV; i++) coefV[i] = unchecked((short)br.Read(16));
+                }
+                if (bytesShifted != 0)
+                {
+                    shiftPos = br.Pos;
+                    br.Skip((long)shift * need * numSamples);
+                }
+                if (br.Overrun) return "truncated ALAC predictor header";
+
+                string e = Dyn64(br, c, pbU, pred, numSamples, chanBits);
+                if (e != null) return e;
+                if (modeU == 0) Unpc64(pred, mixU, numSamples, coefU, numU, chanBits, denU);
+                else
+                {
+                    Unpc64(pred, pred, numSamples, null, 31, chanBits, 0);
+                    Unpc64(pred, mixU, numSamples, coefU, numU, chanBits, denU);
+                }
+                if (stereo)
+                {
+                    e = Dyn64(br, c, pbV, pred, numSamples, chanBits);
+                    if (e != null) return e;
+                    if (modeV == 0) Unpc64(pred, mixV, numSamples, coefV, numV, chanBits, denV);
+                    else
+                    {
+                        Unpc64(pred, pred, numSamples, null, 31, chanBits, 0);
+                        Unpc64(pred, mixV, numSamples, coefV, numV, chanBits, denV);
+                    }
+                }
+            }
+            else
+            {
+                bytesShifted = 0; shift = 0; mixBits = 0; mixRes = 0;
+                chanBits = c.BitDepth;
+                for (int i = 0; i < numSamples; i++)
+                {
+                    mixU[i] = unchecked((int)br.Read(32));
+                    if (stereo) mixV[i] = unchecked((int)br.Read(32));
+                }
+            }
+            if (br.Overrun) return "truncated ALAC packet";
+
+            if (bytesShifted != 0)
+            {
+                AlacBits sb = br.Fork(shiftPos);
+                int total = numSamples * need;
+                for (int i = 0; i < total; i++) shiftBuf[i] = (long)sb.Read(shift);
+                if (sb.Overrun) return "truncated ALAC shifted-byte data";
+            }
+
+            long[] oa = w.Chan[ci];
+            long[] ob = stereo ? w.Chan[ci + 1] : null;
+            for (int i = 0; i < numSamples; i++)
+            {
+                if (stereo)
+                {
+                    long l, r;
+                    if (mixRes != 0)
+                    {
+                        l = mixU[i] + mixV[i] - (((long)mixRes * mixV[i]) >> mixBits);
+                        r = l - mixV[i];
+                    }
+                    else { l = mixU[i]; r = mixV[i]; }
+                    if (bytesShifted != 0)
+                    {
+                        l = (l << shift) | shiftBuf[i * 2];
+                        r = (r << shift) | shiftBuf[i * 2 + 1];
+                    }
+                    oa[i] = SignExtend64(l, 32);
+                    ob[i] = SignExtend64(r, 32);
+                }
+                else
+                {
+                    long l = mixU[i];
+                    if (bytesShifted != 0) l = (l << shift) | shiftBuf[i];
+                    oa[i] = SignExtend64(l, 32);
+                }
+            }
+            if (frames == 0) frames = numSamples;
+            else if (frames != numSamples) return "ALAC: sample count mismatch between elements";
+            ci += need;
+            if (ci >= c.Channels) break; // preserve existing files that omit the optional END tag
+        }
+        if (ci != c.Channels) return "ALAC packet has fewer channels than declared";
+        return null;
+    }
+
+    // Packet-local byte end is exposed by the bit reader to validate every read.
+    private static int brEndBytes(AlacBits br) { return br.EndBytes; }
+
+    private static string Dyn64(AlacBits br, AlacCfg c, int pbFactor, long[] outp, int samples, int maxBits)
+    {
+        uint pb = (uint)((pbFactor * c.Pb) / 4);
+        uint mb = (uint)c.Mb;
+        int kb = c.Kb;
+        uint wb = (1u << kb) - 1;
+        ulong zmode = 0;
+        int i = 0;
+        while (i < samples)
+        {
+            if (br.Overrun) return "truncated ALAC data";
+            uint m = mb >> 9;
+            int k = 31 - Clz(m + 3);
+            if (k > kb) k = kb;
+            ulong n = GetCode64(br, ((1UL << k) - 1UL), k, maxBits);
+            ulong nd = n + zmode;
+            long delta = (long)((nd + 1UL) >> 1);
+            if ((nd & 1UL) != 0) delta = -delta;
+            outp[i++] = delta;
+            if (nd > 0xFFFFUL) mb = 0xFFFF;
+            else mb = unchecked((uint)((ulong)pb * nd + mb - (((ulong)pb * mb) >> 9)));
+            zmode = 0;
+            if (((mb << 2) < 512) && (i < samples))
+            {
+                int kz = Clz(mb) - 24 + (int)((mb + 16) >> 6);
+                if (kz < 1) kz = 1;
+                uint mz = ((1u << kz) - 1) & wb;
+                ulong run = GetCode64(br, mz, kz, 16);
+                if (run > (ulong)(samples - i)) return "invalid ALAC zero-run length";
+                for (ulong j = 0; j < run; j++) outp[i++] = 0;
+                if (run < 0xFFFFUL) zmode = 1;
+                mb = 0;
+            }
+        }
+        return br.Overrun ? "truncated ALAC data" : null;
+    }
+
+    private static ulong GetCode64(AlacBits br, ulong m, int k, int maxBits)
+    {
+        uint win = br.Peek(9);
+        int pre = 0;
+        while (pre < 9 && ((win >> (8 - pre)) & 1) != 0) pre++;
+        if (pre >= 9) { br.Skip(9); return br.Read64(maxBits); }
+        br.Skip(pre + 1);
+        uint v = br.Peek(k);
+        if (v > 1) { br.Skip(k); return (ulong)pre * m + v - 1UL; }
+        br.Skip(k - 1);
+        return (ulong)pre * m;
+    }
+
+    private static void Unpc64(long[] pc1, long[] outp, int num, short[] coefs, int numActive, int chanBits, int denShift)
+    {
+        int chanShift = 64 - chanBits;
+        long denHalf = denShift > 0 ? (1L << (denShift - 1)) : 0;
+        outp[0] = SignExtend64(pc1[0], chanBits);
+        if (numActive == 0)
+        {
+            if (num > 1 && !object.ReferenceEquals(pc1, outp)) Array.Copy(pc1, 1, outp, 1, num - 1);
+            return;
+        }
+        if (numActive == 31)
+        {
+            for (int j = 1; j < num; j++) outp[j] = SignExtend64(pc1[j] + outp[j - 1], chanBits);
+            return;
+        }
+        for (int j = 1; j <= numActive && j < num; j++)
+            outp[j] = SignExtend64(pc1[j] + outp[j - 1], chanBits);
+        int lim = numActive + 1;
+        for (int j = lim; j < num; j++)
+        {
+            long top = outp[j - lim];
+            int pin = j - 1;
+            long sum1 = 0;
+            for (int k = 0; k < numActive; k++) sum1 += (long)coefs[k] * (outp[pin - k] - top);
+            long del = pc1[j], del0 = del;
+            int sg = del > 0 ? 1 : (del < 0 ? -1 : 0);
+            long value = del + top + ((sum1 + denHalf) >> denShift);
+            outp[j] = SignExtend64(value, chanBits);
+            if (sg > 0)
+            {
+                for (int k = numActive - 1; k >= 0; k--)
+                {
+                    long dd = top - outp[pin - k];
+                    int sgn = dd > 0 ? 1 : (dd < 0 ? -1 : 0);
+                    coefs[k] = (short)(coefs[k] - sgn);
+                    del0 -= (long)(numActive - k) * ((sgn * dd) >> denShift);
+                    if (del0 <= 0) break;
+                }
+            }
+            else if (sg < 0)
+            {
+                for (int k = numActive - 1; k >= 0; k--)
+                {
+                    long dd = top - outp[pin - k];
+                    int sgn = dd > 0 ? 1 : (dd < 0 ? -1 : 0);
+                    coefs[k] = (short)(coefs[k] + sgn);
+                    del0 -= (long)(numActive - k) * ((-sgn * dd) >> denShift);
+                    if (del0 >= 0) break;
+                }
+            }
+        }
+    }
+
+    private static int ConvertExact32(AlacCfg c, AlacWork64 w, int frames, int outBits, int[] order, byte[] outBuf)
+    {
+        int o = 0;
+        for (int i = 0; i < frames; i++)
+            for (int j = 0; j < c.Channels; j++)
+            {
+                long value = w.Chan[order == null ? j : order[j]][i];
+                if (value < Int32.MinValue || value > Int32.MaxValue) throw new InvalidDataException("32-bit ALAC output sample overflow");
+                int v = (int)value;
+                outBuf[o++] = (byte)v; outBuf[o++] = (byte)(v >> 8); outBuf[o++] = (byte)(v >> 16); outBuf[o++] = (byte)(v >> 24);
+            }
+        return o;
+    }
+
+    private static int Convert32(AlacCfg c, AlacWork64 w, int frames, int outCh, double[] gl, double[] gr, byte[] outBuf)
+    {
+        int o = 0;
+        if (c.Channels <= 2)
+        {
+            for (int i = 0; i < frames; i++)
+                for (int ch = 0; ch < c.Channels; ch++)
+                {
+                    long sample = w.Chan[ch][i];
+                    long q = (sample + 32768L) >> 16;
+                    if (q > 32767) q = 32767; else if (q < -32768) q = -32768;
+                    short v = (short)q;
+                    outBuf[o++] = (byte)v; outBuf[o++] = (byte)(v >> 8);
+                }
+            return o;
+        }
+        for (int i = 0; i < frames; i++)
+        {
+            double l = 0, r = 0;
+            for (int ch = 0; ch < c.Channels; ch++)
+            {
+                double v = w.Chan[ch][i];
+                l += gl[ch] * v; r += gr[ch] * v;
+            }
+            long ql = (long)Math.Round(l / 65536.0), qr = (long)Math.Round(r / 65536.0);
+            if (ql > 32767) ql = 32767; else if (ql < -32768) ql = -32768;
+            if (qr > 32767) qr = 32767; else if (qr < -32768) qr = -32768;
+            outBuf[o++] = (byte)ql; outBuf[o++] = (byte)(ql >> 8);
+            outBuf[o++] = (byte)qr; outBuf[o++] = (byte)(qr >> 8);
+        }
+        return o;
+    }
+
+    // ---- packet / element decoding ----
+    private static string DecodePacket(AlacBits br, AlacCfg c, AlacWork w, out int frames)
+    {
+        frames = 0;
+        int ci = 0;
+        int[] mixU = w.U, mixV = w.V, pred = w.Pred, shiftBuf = w.Shift;
+        while (true)
+        {
+            if (br.Overrun) return "truncated ALAC packet";
+            int tag = (int)br.Read(3);
+            if (tag == ID_END) break;
+            if (tag == ID_FIL)
+            {
+                int cnt = (int)br.Read(4);
+                if (cnt == 15) cnt += (int)br.Read(8) - 1;
+                br.Skip(cnt * 8L);
+                continue;
+            }
+            if (tag == ID_DSE)
+            {
+                br.Read(4);
+                int align = (int)br.Read(1);
+                int cnt = (int)br.Read(8);
+                if (cnt == 255) cnt += (int)br.Read(8);
+                if (align != 0) br.Align();
+                br.Skip(cnt * 8L);
+                continue;
+            }
+            if (tag != ID_SCE && tag != ID_LFE && tag != ID_CPE) return "unsupported ALAC element " + tag;
+
+            bool stereo = tag == ID_CPE;
+            int need = stereo ? 2 : 1;
+            if (ci + need > c.Channels) return "ALAC packet has more channels than declared";
+            br.Read(4);                                          // element instance tag
+            if (br.Read(12) != 0) return "bad ALAC element header";
+            int hb = (int)br.Read(4);
+            int partial = hb >> 3;
+            int bytesShifted = (hb >> 1) & 3;
+            if (bytesShifted == 3) return "bad ALAC shift";
+            int escape = hb & 1;
+            int shift = bytesShifted * 8;
+            int chanBits = c.BitDepth - shift + (stereo ? 1 : 0);
+            int numSamples = c.FrameLength;
+            if (partial != 0)
+            {
+                long ns = ((long)br.Read(16) << 16) | br.Read(16);
+                if (ns < 1 || ns > c.FrameLength) return "bad ALAC partial frame length";
+                numSamples = (int)ns;
+            }
+
+            int mixBits = 0, mixRes = 0;
+            long shiftPos = -1;
+            if (escape == 0)
+            {
+                int modeU, denU, pbU, numU, modeV = 0, denV = 0, pbV = 0, numV = 0;
+                short[] coefU = new short[32], coefV = new short[32];
+                mixBits = (int)br.Read(8); mixRes = unchecked((sbyte)br.Read(8));   // present for mono too (ignored there)
+                if (!stereo) { mixBits = 0; mixRes = 0; }
+                int h = (int)br.Read(8); modeU = h >> 4; denU = h & 15;
+                h = (int)br.Read(8); pbU = h >> 5; numU = h & 31;
+                for (int i = 0; i < numU; i++) coefU[i] = unchecked((short)br.Read(16));
+                if (stereo)
+                {
+                    h = (int)br.Read(8); modeV = h >> 4; denV = h & 15;
+                    h = (int)br.Read(8); pbV = h >> 5; numV = h & 31;
+                    for (int i = 0; i < numV; i++) coefV[i] = unchecked((short)br.Read(16));
+                }
+                if (bytesShifted != 0)
+                {
+                    shiftPos = br.Pos;
+                    br.Skip((long)shift * need * numSamples);
+                }
+
+                string e = Dyn(br, c, pbU, pred, numSamples, chanBits);
+                if (e != null) return e;
+                if (modeU == 0) Unpc(pred, mixU, numSamples, coefU, numU, chanBits, denU);
+                else
+                {
+                    Unpc(pred, pred, numSamples, null, 31, chanBits, 0);
+                    Unpc(pred, mixU, numSamples, coefU, numU, chanBits, denU);
+                }
+                if (stereo)
+                {
+                    e = Dyn(br, c, pbV, pred, numSamples, chanBits);
+                    if (e != null) return e;
+                    if (modeV == 0) Unpc(pred, mixV, numSamples, coefV, numV, chanBits, denV);
+                    else
+                    {
+                        Unpc(pred, pred, numSamples, null, 31, chanBits, 0);
+                        Unpc(pred, mixV, numSamples, coefV, numV, chanBits, denV);
+                    }
+                }
+            }
+            else
+            {
+                // uncompressed element
+                bytesShifted = 0; shift = 0; mixBits = 0; mixRes = 0;
+                chanBits = c.BitDepth;
+                int sh = 32 - chanBits;
+                for (int i = 0; i < numSamples; i++)
+                {
+                    mixU[i] = ((int)br.Read(chanBits) << sh) >> sh;
+                    if (stereo) mixV[i] = ((int)br.Read(chanBits) << sh) >> sh;
+                }
+            }
+            if (br.Overrun) return "truncated ALAC packet";
+
+            if (bytesShifted != 0)
+            {
+                AlacBits sb = br.Fork(shiftPos);
+                int total = numSamples * need;
+                for (int i = 0; i < total; i++) shiftBuf[i] = (int)sb.Read(shift);
+            }
+
+            // ---- unmix into this element's output channel(s), at the stream's native bit depth ----
+            int[] oa = w.Chan[ci];
+            int[] ob = stereo ? w.Chan[ci + 1] : null;
+            for (int i = 0; i < numSamples; i++)
+            {
+                if (stereo)
+                {
+                    int l, r;
+                    if (mixRes != 0)
+                    {
+                        l = mixU[i] + mixV[i] - ((mixRes * mixV[i]) >> mixBits);
+                        r = l - mixV[i];
+                    }
+                    else { l = mixU[i]; r = mixV[i]; }
+                    if (bytesShifted != 0)
+                    {
+                        l = (l << shift) | shiftBuf[i * 2];
+                        r = (r << shift) | shiftBuf[i * 2 + 1];
+                    }
+                    oa[i] = l; ob[i] = r;
+                }
+                else
+                {
+                    int l = mixU[i];
+                    if (bytesShifted != 0) l = (l << shift) | shiftBuf[i];
+                    oa[i] = l;
+                }
+            }
+            if (frames == 0) frames = numSamples;
+            else if (frames != numSamples) return "ALAC: sample count mismatch between elements";
+            ci += need;
+            if (ci >= c.Channels) break;                       // all channels present; the END tag is optional
+        }
+        if (ci != c.Channels) return "ALAC packet has fewer channels than declared";
+        return null;
+    }
+
+    // Native-depth channel buffers -> interleaved little-endian PCM at the stream's own depth, no mixing.
+    private static int ConvertExact(AlacCfg c, AlacWork w, int frames, int outBits, int[] order, byte[] outBuf)
+    {
+        int o = 0, chn = c.Channels;
+        int up = (c.BitDepth == 20) ? 4 : 0;                       // 20-bit is left-justified into 24-bit
+        for (int i = 0; i < frames; i++)
+        {
+            for (int j = 0; j < chn; j++)
+            {
+                int v = w.Chan[order == null ? j : order[j]][i];
+                if (outBits == 16)
+                {
+                    outBuf[o++] = (byte)v; outBuf[o++] = (byte)(v >> 8);
+                }
+                else if (outBits == 24)
+                {
+                    v <<= up;
+                    outBuf[o++] = (byte)v; outBuf[o++] = (byte)(v >> 8); outBuf[o++] = (byte)(v >> 16);
+                }
+                else
+                {
+                    outBuf[o++] = (byte)v; outBuf[o++] = (byte)(v >> 8); outBuf[o++] = (byte)(v >> 16); outBuf[o++] = (byte)(v >> 24);
+                }
+            }
+        }
+        return o;
+    }
+
+    // Native-depth channel buffers -> interleaved 16-bit little-endian PCM (mono, stereo, or stereo downmix).
+    private static int Convert(AlacCfg c, AlacWork w, int frames, int outCh, double[] gl, double[] gr, byte[] outBuf)
+    {
+        int o = 0;
+        if (c.Channels <= 2)
+        {
+            int[] a = w.Chan[0], b = c.Channels == 2 ? w.Chan[1] : null;
+            for (int i = 0; i < frames; i++)
+            {
+                short sl = To16(a[i], c.BitDepth);
+                outBuf[o++] = (byte)(sl & 0xFF); outBuf[o++] = (byte)((sl >> 8) & 0xFF);
+                if (b != null)
+                {
+                    short sr = To16(b[i], c.BitDepth);
+                    outBuf[o++] = (byte)(sr & 0xFF); outBuf[o++] = (byte)((sr >> 8) & 0xFF);
+                }
+            }
+            return o;
+        }
+        double div = (double)(1L << (c.BitDepth - 16));
+        for (int i = 0; i < frames; i++)
+        {
+            double l = 0, r = 0;
+            for (int ch = 0; ch < c.Channels; ch++)
+            {
+                double v = w.Chan[ch][i];
+                l += gl[ch] * v; r += gr[ch] * v;
+            }
+            long ql = (long)Math.Round(l / div), qr = (long)Math.Round(r / div);
+            if (ql > 32767) ql = 32767; else if (ql < -32768) ql = -32768;
+            if (qr > 32767) qr = 32767; else if (qr < -32768) qr = -32768;
+            outBuf[o++] = (byte)(ql & 0xFF); outBuf[o++] = (byte)((ql >> 8) & 0xFF);
+            outBuf[o++] = (byte)(qr & 0xFF); outBuf[o++] = (byte)((qr >> 8) & 0xFF);
+        }
+        return o;
+    }
+
+    private static short To16(int v, int depth)
+    {
+        if (depth == 16) return (short)v;
+        int down = depth - 16;
+        long r = ((long)v + (1L << (down - 1))) >> down;
+        if (r > 32767) r = 32767; else if (r < -32768) r = -32768;
+        return (short)r;
+    }
+
+    private static int Clz(uint x)
+    {
+        if (x == 0) return 32;
+        int n = 0;
+        while ((x & 0x80000000u) == 0) { n++; x <<= 1; }
+        return n;
+    }
+
+    // Adaptive Golomb-Rice decoding of 'samples' residual values.
+    private static string Dyn(AlacBits br, AlacCfg c, int pbFactor, int[] outp, int samples, int maxBits)
+    {
+        uint pb = (uint)((pbFactor * c.Pb) / 4);
+        uint mb = (uint)c.Mb;
+        int kb = c.Kb;
+        uint wb = (1u << kb) - 1;
+        uint zmode = 0;
+        int i = 0;
+        while (i < samples)
+        {
+            if (br.Overrun) return "truncated ALAC data";
+            uint m = mb >> 9;
+            int k = 31 - Clz(m + 3);
+            if (k > kb) k = kb;
+            uint n = GetCode(br, (1u << k) - 1, k, maxBits);
+            ulong nd = (ulong)n + zmode;
+            int del = (int)((nd + 1) >> 1);
+            if ((nd & 1) != 0) del = -del;
+            outp[i++] = del;
+            if (nd > 0xFFFF) mb = 0xFFFF;
+            else mb = unchecked(pb * (uint)nd + mb - ((pb * mb) >> 9));
+            zmode = 0;
+            if (((mb << 2) < 512) && (i < samples))
+            {
+                // Run of zero samples. The run length is Rice coded with its own parameter,
+                // and the running mean is reset to 0 once the run has been consumed.
+                int kz = Clz(mb) - 24 + (int)((mb + 16) >> 6);
+                if (kz < 1) kz = 1;
+                uint mz = ((1u << kz) - 1) & wb;
+                uint run = GetCode(br, mz, kz, 16);
+                if ((long)i + run > samples) 
+				{
+					if (c.StrictRice)
+						return "invalid ALAC zero-run length";
+					run = (uint)(samples - i);
+				}
+                for (uint j = 0; j < run; j++) outp[i++] = 0;
+                if (run < 0xFFFF) zmode = 1;
+                mb = 0;
+            }
+        }
+        return null;
+    }
+
+    private static uint GetCode(AlacBits br, uint m, int k, int maxBits)
+    {
+        uint win = br.Peek(9);                               // unary prefix: up to 9 leading ones
+        int pre = 0;
+        while (pre < 9 && ((win >> (8 - pre)) & 1) != 0) pre++;
+        if (pre >= 9) { br.Skip(9); return br.Read(maxBits); }   // escape: raw value
+        br.Skip(pre + 1);
+        uint v = br.Peek(k);
+        if (v > 1) { br.Skip(k); return (uint)pre * m + v - 1; }
+        br.Skip(k - 1);
+        return (uint)pre * m;
+    }
+
+    private static int Sign(int x) { return x > 0 ? 1 : (x < 0 ? -1 : 0); }
+
+    // Inverse of the adaptive FIR predictor.
+    private static void Unpc(int[] pc1, int[] outp, int num, short[] coefs, int numActive, int chanBits, int denShift)
+    {
+        int chanShift = 32 - chanBits;
+        int denHalf = denShift > 0 ? (1 << (denShift - 1)) : 0;
+        outp[0] = pc1[0];
+        if (numActive == 0)
+        {
+            if (num > 1 && !object.ReferenceEquals(pc1, outp)) Array.Copy(pc1, 1, outp, 1, num - 1);
+            return;
+        }
+        if (numActive == 31)
+        {
+            for (int j = 1; j < num; j++)
+            {
+                int d = pc1[j] + outp[j - 1];
+                outp[j] = (d << chanShift) >> chanShift;
+            }
+            return;
+        }
+        for (int j = 1; j <= numActive && j < num; j++)
+        {
+            int d = pc1[j] + outp[j - 1];
+            outp[j] = (d << chanShift) >> chanShift;
+        }
+        int lim = numActive + 1;
+        for (int j = lim; j < num; j++)
+        {
+            int top = outp[j - lim];
+            int pin = j - 1;
+            int sum1 = 0;
+            for (int k = 0; k < numActive; k++) sum1 += coefs[k] * (outp[pin - k] - top);
+            int del = pc1[j];
+            int del0 = del;
+            int sg = Sign(del);
+            del += top + ((sum1 + denHalf) >> denShift);
+            outp[j] = (del << chanShift) >> chanShift;
+            if (sg > 0)
+            {
+                for (int k = numActive - 1; k >= 0; k--)
+                {
+                    int dd = top - outp[pin - k];
+                    int sgn = Sign(dd);
+                    coefs[k] = (short)(coefs[k] - sgn);
+                    del0 -= (numActive - k) * ((sgn * dd) >> denShift);
+                    if (del0 <= 0) break;
+                }
+            }
+            else if (sg < 0)
+            {
+                for (int k = numActive - 1; k >= 0; k--)
+                {
+                    int dd = top - outp[pin - k];
+                    int sgn = Sign(dd);
+                    coefs[k] = (short)(coefs[k] + sgn);
+                    del0 -= (numActive - k) * ((-sgn * dd) >> denShift);
+                    if (del0 >= 0) break;
+                }
+            }
+        }
+    }
+}
 '@
 
 try {
@@ -2359,11 +5529,27 @@ function Test-NameMatch {
     return ([System.IO.Path]::GetFileName($Path).IndexOf($Query, [System.StringComparison]::OrdinalIgnoreCase) -ge 0)
 }
 
+function Get-AlacProbeExt { return @('.caf', '.m4a', '.m4b', '.mp4', '.mov') }
+
+function Test-AlacFile {
+    param([string]$Path)
+    try { return [bool][DirectPcmAudioEngine]::IsAlacFile($Path) } catch { return $false }
+}
+
 function Get-MediaKind {
     param([string]$Path)
     $ext = [System.IO.Path]::GetExtension($Path).ToLowerInvariant()
     if ($AudioExt -contains $ext) { return 'audio' }
+    if ((Get-AlacProbeExt) -contains $ext -and (Test-AlacFile $Path)) { return 'audio' }
     return 'video'
+}
+
+function Get-AudioMediaFiles {
+    foreach ($path in (Get-MediaFiles ($AudioExt + (Get-AlacProbeExt)))) {
+        $ext = [System.IO.Path]::GetExtension($path).ToLowerInvariant()
+        if ($AudioExt -contains $ext) { $path; continue }
+        if (Test-AlacFile $path) { $path }
+    }
 }
 
 function Resolve-MediaPath {
@@ -2419,7 +5605,7 @@ function Start-AudioMode {
 $SongArg = $global:AudioSearchArg
 
 # Load songs
-$global:Songs = @(Get-MediaFiles $AudioExt)
+$global:Songs = @(Get-AudioMediaFiles)
 
 if (-not $global:Songs -and -not $global:AudioDirectFile) {
     Write-Host "No audio files found under $MusicDir" -ForegroundColor Yellow
@@ -2477,6 +5663,20 @@ function Get-PlayablePath {
     param([string]$File)
 
     $ext = [System.IO.Path]::GetExtension($File).ToLowerInvariant()
+
+    # AAC stored in a CAF: Media Foundation cannot read the CAF container, so remux the packets to ADTS.
+    if ($ext -eq '.caf' -and [DirectPcmAudioEngine]::IsCafAac($File)) {
+        $adts = Join-Path $global:TempAudioDir ([guid]::NewGuid().ToString('N') + '.aac')
+        try {
+            [void][System.IO.Directory]::CreateDirectory($global:TempAudioDir)
+            $err = [DirectPcmAudioEngine]::CafAacToAdts($File, $adts)
+            if (-not $err) { $global:TempAudioFile = $adts; return $adts }
+            Write-Host "  $err" -ForegroundColor Red
+        }
+        catch { }
+        if (Test-Path -LiteralPath $adts) { Remove-Item -LiteralPath $adts -Force -ErrorAction SilentlyContinue }
+        return $File
+    }
 
     if ($ext -ne '.wav' -and $ext -ne '.mp3') { return $File }
 
@@ -2791,6 +5991,46 @@ function Play-Current {
             }
         }
         return
+    }
+
+    if ($ext -eq '.caf' -and -not (Test-AlacFile $file) -and -not [DirectPcmAudioEngine]::IsCafAac($file)) {
+        try {
+            [DirectPcmAudioEngine]::OpenCafPcm($file)
+            $global:Alias = 'DirectPCM'
+            $global:Paused = $false
+            $global:AudioHasPlayed = $true
+            $global:PlayStartedAt = [DateTime]::UtcNow
+            $global:ArrowSteps = 0
+            Update-KeyBuffer
+            $global:SeekEnabled = $true
+            Set-PlayerVolume $global:Volume $true
+            return
+        }
+        catch {
+            [DirectPcmAudioEngine]::Close()
+            $global:Alias = $null
+            Write-Host "  Could not decode/play CAF: $($_.Exception.Message)" -ForegroundColor Red
+            return
+        }
+    }
+
+    $useAlac = ($ext -eq '.m4a' -or $ext -eq '.alac' -or $ext -eq '.m4b')
+    if ((Get-AlacProbeExt) -contains $ext) { $useAlac = Test-AlacFile $file }
+    if ($useAlac) {
+        try {
+            if ([DirectPcmAudioEngine]::OpenAlac($file)) {
+                $global:Alias = 'DirectPCM'
+                $global:Paused = $false
+                $global:AudioHasPlayed = $true
+                $global:PlayStartedAt = [DateTime]::UtcNow
+                $global:ArrowSteps = 0
+                Update-KeyBuffer
+                $global:SeekEnabled = $true
+                Set-PlayerVolume $global:Volume $true
+                return
+            }
+        }
+        catch { [DirectPcmAudioEngine]::Close() }   # fall through to MFPlay
     }
 
     $playPath = Get-PlayablePath $file
@@ -3322,7 +6562,7 @@ try {
         Write-Host "====================================" -ForegroundColor DarkCyan
         Write-Host "   WINDOWS PS1 MEDIA PLAYER CLI" -ForegroundColor Cyan
         Write-Host "====================================" -ForegroundColor DarkCyan
-        Write-Host "  1. Audio  (MP3 / WAV / FLAC / M4A / AAC / WMA / OGG / AIFF / AIF / AIFC)"
+        Write-Host "  1. Audio  (MP3 / WAV / FLAC / M4A / M4B / AAC / WMA / OGG / AIFF / AIF / AIFC / ALAC / CAF)"
         Write-Host "  2. Video  (GUI window; also opens any audio file)"
         Write-Host "  0. Exit"
         Write-Host ""
