@@ -5908,7 +5908,20 @@ function Show-Progress {
     if (-not $global:Alias) { return }
     $pos = Get-TrackPosition
     $dur = Get-TrackDuration
+	if ($dur -gt 0) { $global:ProgressLastDuration = [long]$dur }
+	elseif ($global:ProgressLastDuration -gt 0) { $dur = [long]$global:ProgressLastDuration }
     if ($dur -le 0) { return }
+	if ($pos -gt 0 -and $pos -le $dur) {
+		$global:ProgressLastPosition = [long]$pos
+	} elseif ($global:ProgressLastPosition -gt 0) {
+		$pos = [long]$global:ProgressLastPosition
+	}
+	if ($global:Alias -ne 'DirectPCM' -and $global:AudioHasPlayed) {
+		try {
+			if ([NativeMfAudioEngine]::GetState() -eq 1) { $pos = $dur }
+		} catch { }
+	}
+	$pos = [long][math]::Max(0, [math]::Min($dur, $pos))
     $posStr = Format-Time $pos
     $durStr = Format-Time $dur
     $pct = [int][math]::Max(0, [math]::Min(30, [math]::Floor(($pos / $dur) * 30)))
@@ -5926,6 +5939,8 @@ function Set-PlayerVolume($vol, $quiet = $false) {
 
 function Play-Current {
     Stop-Current
+	$global:ProgressLastDuration = 0L
+	$global:ProgressLastPosition = 0L
     $file = $global:Queue[$global:Index]
     Write-Host "`nNow playing: $(Split-Path $file -Leaf)" -ForegroundColor Cyan
     Show-Notification "Now Playing" (Split-Path $file -Leaf)
@@ -6347,6 +6362,8 @@ $global:LastPlayedIndex = 0
 $global:QueueOpen       = $false
 #$global:PreSearchFile   = $null
 $global:AudioHasPlayed  = $false
+$global:ProgressLastDuration = 0L
+$global:ProgressLastPosition = 0L
 $global:PlayStartedAt   = [DateTime]::UtcNow
 $global:ValidKeys = @('N','B','P','S','Q','L','R','F','OemPlus','OemMinus','X')
 
