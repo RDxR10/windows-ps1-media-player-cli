@@ -911,6 +911,8 @@ Test-Case 'Show-Progress renders state, bar and times' {
     Assert-Logged 'PAUSED'
 }
 Test-Case 'Show-Progress prints nothing without a track or before the duration is known' {
+    $global:ProgressLastDuration = 0L
+    $global:ProgressLastPosition = 0L
     Show-Progress
     $global:Alias = 'x'; [NativeMfAudioEngine]::DurationMs = 0
     Show-Progress
