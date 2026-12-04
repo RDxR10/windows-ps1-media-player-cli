@@ -46,6 +46,10 @@ powershell -ep bypass -f .\play.ps1 'path to filename.ext'
 - **Playback Controls:** Control video playback through the player interface.
 - **Seeking:** Seek forward and backward within the current video using the arrow keys.
 
+## Acknowledgments
+
+ChatGPT & Claude
+
 ## New Features/Updates
 
 * 05-04-2026 [FEAT]: Queue now opens in a separate view with arrow key navigation to select and play a song; current song continues playing during navigation and auto-advance to the next song is suspended until the queue is closed.
