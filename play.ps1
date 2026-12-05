@@ -1,14 +1,24 @@
 param(
+    [ValidateRange(0.0, 2.0)]
+    [double]$OpusCenterGain = 0.707,
+    [ValidateRange(0.0, 2.0)]
+    [double]$OpusSurroundGain = 0.707,
+    [ValidateRange(0.0, 2.0)]
+    [double]$OpusBackCenterGain = 0.5,
+    [ValidateRange(0.0, 2.0)]
+    [double]$OpusLfeGain = 0.0,
+    [ValidateRange(0.0, 1.0)]
+    [double]$OpusDownmixGain = 0.45,
     [Parameter(Position = 0, ValueFromRemainingArguments = $true)]
     [string[]]$MediaArgs
 )
 $Name = ($MediaArgs -join ' ').Trim()
 
 $ErrorActionPreference = 'Stop'
-$MusicDir = $PSScriptRoot
-if ([string]::IsNullOrWhiteSpace($MusicDir)) { $MusicDir = (Get-Location).Path }
+$MediaDir = $PSScriptRoot
+if ([string]::IsNullOrWhiteSpace($MediaDir)) { $MediaDir = (Get-Location).Path }
 
-$AudioExt = @('.mp3', '.wav', '.flac', '.m4a', '.m4b', '.aac', '.wma', '.ogg', '.aiff', '.aif', '.aifc', '.alac', '.caf')
+$AudioExt = @('.mp3', '.wav', '.flac', '.m4a', '.m4b', '.aac', '.wma', '.ogg', '.opus', '.aiff', '.aif', '.aifc', '.alac', '.caf')
 $VideoExt = @('.mp4', '.mkv', '.avi', '.mov', '.wmv', '.m4v')
 $AllExt   = $AudioExt + $VideoExt
 
@@ -1835,6 +1845,833 @@ internal static class CafPcmDecoder
     }
 }
 
+// ---- Opus (.opus) decoding through the Windows Media Foundation Opus decoder MFT ----
+// The Ogg container is parsed here (OggPacketReader); only the codec work is done by the
+// decoder that ships with Windows.
+public static class OpusMftDecoder
+{
+    [DllImport("mfplat.dll", ExactSpelling = true)] private static extern int MFStartup(int version, int flags);
+    [DllImport("mfplat.dll", ExactSpelling = true)] private static extern int MFShutdown();
+    [DllImport("mfplat.dll", ExactSpelling = true)] private static extern int MFCreateMediaType(out IntPtr type);
+    [DllImport("mfplat.dll", ExactSpelling = true)] private static extern int MFCreateSample(out IntPtr sample);
+    [DllImport("mfplat.dll", ExactSpelling = true)] private static extern int MFCreateMemoryBuffer(int maxLength, out IntPtr buffer);
+    [DllImport("mfplat.dll", ExactSpelling = true)]
+    private static extern int MFTEnumEx(ref Guid category, int flags, ref RegisterTypeInfo inputType,
+        IntPtr outputType, out IntPtr activations, out int count);
+    [DllImport("ole32.dll", ExactSpelling = true)] private static extern void CoTaskMemFree(IntPtr p);
+
+    [StructLayout(LayoutKind.Sequential)] private struct RegisterTypeInfo { public Guid Major; public Guid Sub; }
+    [StructLayout(LayoutKind.Sequential)] private struct OutputStreamInfo { public uint Flags, Size, Alignment; }
+    [StructLayout(LayoutKind.Sequential)] private struct OutputDataBuffer { public uint StreamId; public IntPtr Sample; public uint Status; public IntPtr Events; }
+
+    private const int MF_VERSION = 0x00020070;
+    private const int MF_E_NEED_MORE_INPUT = unchecked((int)0xC00D6D72);
+    private const int MF_E_STREAM_CHANGE = unchecked((int)0xC00D6D61);
+    private static readonly Guid CategoryAudioDecoder = new Guid("9EA73FB4-EF7A-4559-8D5D-719D8F0426C7");
+    private static readonly Guid MajorAudio = new Guid("73647561-0000-0010-8000-00AA00389B71");
+    private static readonly Guid SubOpus = new Guid("0000704F-0000-0010-8000-00AA00389B71");
+    private static readonly Guid SubPcm = new Guid("00000001-0000-0010-8000-00AA00389B71");
+    private static readonly Guid SubFloat = new Guid("00000003-0000-0010-8000-00AA00389B71");
+    private static readonly Guid MT_MAJOR_TYPE = new Guid("48eba18e-f8c9-4687-bf11-0a74c9f96a8f");
+    private static readonly Guid MT_SUBTYPE = new Guid("f7e34c9a-42e8-4714-b74b-cb29d72c35e5");
+    private static readonly Guid MT_CHANNELS = new Guid("37e48bf5-645e-4c5b-89de-ada9e29b696a");
+    private static readonly Guid MT_RATE = new Guid("5faeeae7-0290-4c31-9e8a-c534f68d9dba");
+    private static readonly Guid MT_BITS = new Guid("f2deb57f-40fa-4764-aa33-ed4f2d1ff669");
+    private static readonly Guid MT_USER_DATA = new Guid("b6bc765f-4c3b-40a4-bd51-2535b66fe09d");
+
+    // ---- raw COM vtable calls (avoids declaring the large IMFAttributes / IMFTransform interfaces) ----
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int D_Ptr(IntPtr self, IntPtr a);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int D_Activate(IntPtr self, ref Guid iid, out IntPtr obj);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int D_SetGuid(IntPtr self, ref Guid key, ref Guid v);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int D_GetGuid(IntPtr self, ref Guid key, out Guid v);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int D_SetU32(IntPtr self, ref Guid key, uint v);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int D_SetBlob(IntPtr self, ref Guid key, byte[] b, uint n);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int D_GetU32(IntPtr self, ref Guid key, out uint v);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int D_GetAvail(IntPtr self, uint stream, uint index, out IntPtr type);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int D_SetType(IntPtr self, uint stream, IntPtr type, uint flags);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int D_OutInfo(IntPtr self, uint stream, out OutputStreamInfo info);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int D_Message(IntPtr self, int msg, IntPtr param);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int D_ProcIn(IntPtr self, uint stream, IntPtr sample, uint flags);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int D_ProcOut(IntPtr self, uint flags, uint count, ref OutputDataBuffer buf, out uint status);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int D_I64(IntPtr self, long v);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int D_AddBuf(IntPtr self, IntPtr buf);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int D_Contig(IntPtr self, out IntPtr buf);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int D_Lock(IntPtr self, out IntPtr data, out int max, out int cur);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int D_Unlock(IntPtr self);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int D_SetLen(IntPtr self, int n);
+
+    private static T Fn<T>(IntPtr obj, int slot) where T : class
+    {
+        IntPtr vtbl = Marshal.ReadIntPtr(obj);
+        IntPtr fp = Marshal.ReadIntPtr(vtbl, slot * IntPtr.Size);
+        return (T)(object)Marshal.GetDelegateForFunctionPointer(fp, typeof(T));
+    }
+    private static void Hr(int hr, string op) { if (hr < 0) throw new InvalidOperationException(op + " failed: 0x" + hr.ToString("X8")); }
+    private static void Release(IntPtr p) { if (p != IntPtr.Zero) Marshal.Release(p); }
+
+    // IMFAttributes slots: GetUINT32=7 GetGUID=10 SetUINT32=21 SetGUID=24 SetBlob=26
+    // IMFTransform slots: GetOutputStreamInfo=7 GetOutputAvailableType=14 SetInputType=15 SetOutputType=16
+    //                     ProcessMessage=23 ProcessInput=24 ProcessOutput=25
+    // IMFSample slots: SetSampleTime=36 SetSampleDuration=38 AddBuffer=42 ConvertToContiguousBuffer=41
+    // IMFMediaBuffer slots: Lock=3 Unlock=4 SetCurrentLength=6
+
+    private static IntPtr NewInputType(int channels, byte[] head)
+    {
+        IntPtr t; Hr(MFCreateMediaType(out t), "MFCreateMediaType");
+        Guid k = MT_MAJOR_TYPE, v = MajorAudio;
+        Hr(Fn<D_SetGuid>(t, 24)(t, ref k, ref v), "set major type");
+        k = MT_SUBTYPE; v = SubOpus;
+        Hr(Fn<D_SetGuid>(t, 24)(t, ref k, ref v), "set subtype");
+        k = MT_CHANNELS; Hr(Fn<D_SetU32>(t, 21)(t, ref k, (uint)channels), "set channels");
+        k = MT_RATE; Hr(Fn<D_SetU32>(t, 21)(t, ref k, 48000), "set rate");
+        k = MT_USER_DATA; Hr(Fn<D_SetBlob>(t, 26)(t, ref k, head, (uint)head.Length), "set user data");
+        return t;
+    }
+	
+    // Picks the decoder's 16-bit PCM (preferred) or float output type. Returns true when the format is float.
+    private static bool SelectOutput(IntPtr mft)
+    {
+        IntPtr best = IntPtr.Zero; bool bestFloat = false;
+        for (uint i = 0; i < 32; i++)
+        {
+            IntPtr t;
+            if (Fn<D_GetAvail>(mft, 14)(mft, 0, i, out t) < 0) break;
+            Guid key = MT_SUBTYPE, sub;
+            bool ok = Fn<D_GetGuid>(t, 10)(t, ref key, out sub) >= 0;
+            uint bits = 0; Guid bk = MT_BITS; if (ok) Fn<D_GetU32>(t, 7)(t, ref bk, out bits);
+            bool isPcm16 = ok && sub == SubPcm && (bits == 16 || bits == 0);
+            bool isFloat = ok && sub == SubFloat;
+            if (isPcm16) { Release(best); best = t; bestFloat = false; break; }
+            if (isFloat && best == IntPtr.Zero) { best = t; bestFloat = true; continue; }
+            Release(t);
+        }
+        if (best == IntPtr.Zero) throw new InvalidOperationException("Opus decoder offers no PCM/float output type");
+        try { Hr(Fn<D_SetType>(mft, 16)(mft, 0, best, 0), "SetOutputType"); }
+        finally { Release(best); }
+        return bestFloat;
+    }
+
+    // Number of 48 kHz samples in one Opus packet, from its TOC byte.
+    private static int PacketSamples(byte[] p)
+    {
+        if (p.Length < 1) return 0;
+        int toc = p[0], cfg = toc >> 3, c = toc & 3, fs;
+        if (cfg < 12) { int[] a = { 480, 960, 1920, 2880 }; fs = a[cfg & 3]; }
+        else if (cfg < 16) fs = (cfg & 1) == 0 ? 480 : 960;
+        else { int[] a = { 120, 240, 480, 960 }; fs = a[cfg & 3]; }
+        int frames = c == 0 ? 1 : (c == 3 ? (p.Length > 1 ? (p[1] & 0x3F) : 0) : 2);
+        return fs * frames;
+    }
+
+    private static IntPtr CreateDecoder()
+    {
+        IntPtr m = CreateDecoder(0x01 | 0x10 | 0x40);                 // sync | local | sort-and-filter
+        return m != IntPtr.Zero ? m : CreateDecoder(0x01 | 0x02 | 0x04 | 0x10 | 0x40);   // everything the probe enumerated
+    }
+
+    private static IntPtr CreateDecoder(int flags)
+    {
+        RegisterTypeInfo input = new RegisterTypeInfo(); input.Major = MajorAudio; input.Sub = SubOpus;
+        Guid cat = CategoryAudioDecoder;
+        IntPtr acts = IntPtr.Zero; int count = 0;
+        Hr(MFTEnumEx(ref cat, flags, ref input, IntPtr.Zero, out acts, out count), "MFTEnumEx");
+        IntPtr mft = IntPtr.Zero;
+        try
+        {
+            if (acts == IntPtr.Zero || count < 1) return IntPtr.Zero;
+            Guid iidTransform = new Guid("BF94C121-5B05-4E6F-8000-BA598961414D");   // IID_IMFTransform
+            for (int i = 0; i < count && mft == IntPtr.Zero; i++)
+            {
+                IntPtr act = Marshal.ReadIntPtr(acts, i * IntPtr.Size);
+                if (act == IntPtr.Zero) continue;
+                IntPtr obj;
+                // IMFActivate::ActivateObject is vtable slot 33 (IUnknown 3 + IMFAttributes 30)
+                if (Fn<D_Activate>(act, 33)(act, ref iidTransform, out obj) >= 0) mft = obj;
+            }
+        }
+        finally
+        {
+            if (acts != IntPtr.Zero)
+            {
+                for (int i = 0; i < count; i++) Release(Marshal.ReadIntPtr(acts, i * IntPtr.Size));
+                CoTaskMemFree(acts);
+            }
+        }
+        return mft;
+    }
+
+    // Opus channel layouts. Mapping family 1 uses Vorbis channel order; waveOut wants WAVE order.
+    private static int[] VorbisToWave(int ch)
+    {
+        switch (ch)
+        {
+            case 3: return new int[] { 0, 2, 1 };
+            case 4: return new int[] { 0, 1, 2, 3 };
+            case 5: return new int[] { 0, 2, 1, 3, 4 };
+            case 6: return new int[] { 0, 2, 1, 5, 3, 4 };
+            case 7: return new int[] { 0, 2, 1, 6, 5, 3, 4 };
+            case 8: return new int[] { 0, 2, 1, 7, 5, 6, 3, 4 };
+            default: return null;
+        }
+    }
+    private static int WaveMask(int ch)
+    {
+        switch (ch)
+        {
+            case 3: return 0x7;     // FL FR FC
+            case 4: return 0x33;    // FL FR BL BR
+            case 5: return 0x37;    // FL FR FC BL BR
+            case 6: return 0x3F;    // 5.1
+            case 7: return 0x70F;   // FL FR FC LFE BC SL SR
+            case 8: return 0x63F;   // 7.1
+            default: return 0;
+        }
+    }
+
+    private static int ReadLen(byte[] b, ref int pos)
+    {
+        if (pos >= b.Length) throw new InvalidDataException("truncated packet");
+        int b0 = b[pos++];
+		int len;
+        if (b0 < 252) 
+			len = b0;
+		else 
+		{	
+			if (pos >= b.Length) throw new InvalidDataException("truncated packet");
+			len = 4 * b[pos++] + b0;
+		}
+        if (len > 1275) {
+			throw new InvalidDataException("invalid Opus frame length");
+		}
+		return len;
+    }
+    private static void WriteLen(MemoryStream o, int len)
+    {
+        if (len < 252) { o.WriteByte((byte)len); return; }
+        int b0 = 252 + (len & 3);
+        o.WriteByte((byte)b0); o.WriteByte((byte)((len - b0) >> 2));
+    }
+
+    // Splits one self-delimited Opus packet (every stream of a multistream packet except the last)
+    // into a standard packet plus the bytes that follow it.
+    private static bool SplitSelfDelimited(byte[] b, out byte[] std, out byte[] rest)
+    {
+        std = null; rest = null;
+        try
+        {
+            if (b.Length < 1) return false;
+            int toc = b[0], code = toc & 3, pos = 1;
+            MemoryStream o = new MemoryStream();
+            o.WriteByte((byte)toc);
+            int consumed;
+            if (code == 0)
+            {
+                int len = ReadLen(b, ref pos);
+				if (len < 0 || len > b.Length - pos) return false;
+                o.Write(b, pos, len); consumed = pos + len;
+            }
+            else if (code == 1)
+            {
+                int len = ReadLen(b, ref pos);
+				if (len < 0 || len > (b.Length - pos) / 2) return false;
+                o.Write(b, pos, 2 * len); consumed = pos + 2 * len;
+            }
+            else if (code == 2)
+            {
+                int l1 = ReadLen(b, ref pos), l2 = ReadLen(b, ref pos);
+				if (l1 < 0 || l2 < 0 || l1 > b.Length - pos || l2 > b.Length - pos - l1) return false;
+                WriteLen(o, l1);
+                o.Write(b, pos, l1 + l2); consumed = pos + l1 + l2;
+            }
+            else
+            {
+				if (pos >= b.Length) return false;
+                int cb = b[pos++];
+                int m = cb & 0x3F; 
+				if (m < 1 || m > 48) return false;
+				bool pad = (cb & 0x40) != 0, vbr = (cb & 0x80) != 0;
+                o.WriteByte((byte)cb);
+                int padLen = 0;
+                if (pad)
+                {
+                    while (true)
+                    {
+                        if (pos >= b.Length) return false;
+						int pb = b[pos++]; o.WriteByte((byte)pb);
+                        if (pb == 255) padLen += 254; else { padLen += pb; break; }
+                    }
+                }
+                int[] lens = new int[m];
+                if (vbr) { for (int i = 0; i < m; i++) lens[i] = ReadLen(b, ref pos); }
+                else { int l = ReadLen(b, ref pos); for (int i = 0; i < m; i++) lens[i] = l; }
+                int total = 0;
+                for (int i = 0; i < m; i++) 
+				{
+					if (lens[i] < 0 || lens[i] > 1275 || lens[i] > b.Length - pos - total) return false;
+					
+					total += lens[i];
+				}
+				if (padLen > b.Length - pos - total)
+					return false;
+                if (vbr) { for (int i = 0; i < m - 1; i++) WriteLen(o, lens[i]); }
+                o.Write(b, pos, total);
+                pos += total;
+                if (padLen > 0) { o.Write(b, pos, padLen); pos += padLen; }
+                consumed = pos;
+            }
+            if (consumed > b.Length) return false;
+            std = o.ToArray();
+            rest = new byte[b.Length - consumed];
+            Buffer.BlockCopy(b, consumed, rest, 0, rest.Length);
+            return true;
+        }
+        catch (Exception) { return false; }
+    }
+
+    private static byte[] MakeHead(int ch, int preSkip)
+    {
+        byte[] h = new byte[19];
+        Encoding.ASCII.GetBytes("OpusHead").CopyTo(h, 0);
+        h[8] = 1; h[9] = (byte)ch;
+        h[10] = (byte)(preSkip & 0xFF); h[11] = (byte)(preSkip >> 8);
+        h[12] = 0x80; h[13] = 0xBB;   // 48000 Hz
+        return h;
+    }
+
+    private static IntPtr OpenStream(int ch, int preSkip, out bool isFloat)
+    {
+        IntPtr mft = CreateDecoder();
+        if (mft == IntPtr.Zero) throw new InvalidOperationException("no usable Media Foundation Opus decoder was found on this Windows install");
+        try
+        {
+            IntPtr inType = NewInputType(ch, MakeHead(ch, preSkip));
+            try { Hr(Fn<D_SetType>(mft, 15)(mft, 0, inType, 0), "SetInputType"); }
+            finally { Release(inType); }
+            isFloat = SelectOutput(mft);
+            Hr(Fn<D_Message>(mft, 23)(mft, 0x10000000, IntPtr.Zero), "BEGIN_STREAMING");
+            Hr(Fn<D_Message>(mft, 23)(mft, 0x10000003, IntPtr.Zero), "START_OF_STREAM");
+            return mft;
+        }
+        catch { Release(mft); throw; }
+    }
+
+    // Defaults preserve the original surround-to-stereo fallback mix.
+    public static float DownmixCenterGain = 0.707f;
+    public static float DownmixSurroundGain = 0.707f;
+    public static float DownmixBackCenterGain = 0.5f;
+    public static float DownmixLfeGain = 0.0f;
+    public static float DownmixOutputGain = 0.45f;
+
+    // Keep the original API and its exact default mix for existing callers.
+    public static byte[] DownmixToStereo(byte[] pcm, int ch, int mask)
+    {
+        return DownmixToStereo(pcm, ch, mask, 0.707f, 0.707f, 0.5f, 0.0f, 0.45f);
+    }
+
+    // Configurable plain stereo mix of an interleaved 16-bit WAVE-ordered stream.
+    public static byte[] DownmixToStereo(byte[] pcm, int ch, int mask,
+        float centerGain, float surroundGain, float backCenterGain, float lfeGain, float outputGain)
+    {
+        if (pcm == null || ch < 1 || ch > 8 || pcm.Length % (ch * 2) != 0)
+            throw new InvalidDataException("invalid surround PCM buffer");
+        if (float.IsNaN(centerGain) || float.IsInfinity(centerGain) || centerGain < 0 || centerGain > 2 ||
+            float.IsNaN(surroundGain) || float.IsInfinity(surroundGain) || surroundGain < 0 || surroundGain > 2 ||
+            float.IsNaN(backCenterGain) || float.IsInfinity(backCenterGain) || backCenterGain < 0 || backCenterGain > 2 ||
+            float.IsNaN(lfeGain) || float.IsInfinity(lfeGain) || lfeGain < 0 || lfeGain > 2 ||
+            float.IsNaN(outputGain) || float.IsInfinity(outputGain) || outputGain < 0 || outputGain > 1)
+            throw new ArgumentOutOfRangeException("downmix gain", "downmix gains are outside their supported ranges");
+        if (mask == 0) mask = WaveMask(ch);   // unknown layout: assume WAVE order
+        int[] role = new int[ch];   // 0=L 1=R 2=C 3=LFE 4=back/side L 5=back/side R 6=back centre
+        int[] bits = { 0x1, 0x2, 0x4, 0x8, 0x10, 0x20, 0x100, 0x200, 0x400 };
+        int[] roles = { 0, 1, 2, 3, 4, 5, 6, 4, 5 };
+        int c = 0;
+        for (int i = 0; i < bits.Length && c < ch; i++) if ((mask & bits[i]) != 0) role[c++] = roles[i];
+        int frames = pcm.Length / (ch * 2);
+        byte[] o = new byte[frames * 4];
+        for (int f = 0; f < frames; f++)
+        {
+            float l = 0, r = 0;
+            for (int k = 0; k < ch; k++)
+            {
+                float v = (short)(pcm[(f * ch + k) * 2] | pcm[(f * ch + k) * 2 + 1] << 8);
+                switch (role[k])
+                {
+                    case 0: l += v; break;
+                    case 1: r += v; break;
+                    case 2: l += v * centerGain; r += v * centerGain; break;
+                    case 3: l += v * lfeGain; r += v * lfeGain; break;
+                    case 4: l += v * surroundGain; break;
+                    case 5: r += v * surroundGain; break;
+                    case 6: l += v * backCenterGain; r += v * backCenterGain; break;
+                }
+            }
+            l *= outputGain; r *= outputGain;
+            int sl = (int)Math.Round(l), sr = (int)Math.Round(r);
+            if (sl > 32767) sl = 32767; else if (sl < -32768) sl = -32768;
+            if (sr > 32767) sr = 32767; else if (sr < -32768) sr = -32768;
+            o[f * 4] = (byte)(sl & 0xFF); o[f * 4 + 1] = (byte)((sl >> 8) & 0xFF);
+            o[f * 4 + 2] = (byte)(sr & 0xFF); o[f * 4 + 3] = (byte)((sr >> 8) & 0xFF);
+        }
+        return o;
+    }
+
+    // ---- Opus Ambisonics (RFC 8486, mapping families 2 and 3) ----
+    // Allowed channel counts are (n+1)^2 + 2j for order n = 0..14 and j = 0|1 (non-diegetic stereo present).
+    // ACN/SN3D components come first, then the optional Ls/Rs pair.
+    private static bool AmbisonicsLayout(int ch, out int ambisonicChannels, out bool hasNonDiegeticStereo)
+    {
+        ambisonicChannels = 0; hasNonDiegeticStereo = false;
+        for (int n = 0; n <= 14; n++)
+        {
+            int count = (n + 1) * (n + 1);
+            if (ch == count) { ambisonicChannels = count; return true; }
+            if (ch == count + 2) { ambisonicChannels = count; hasNonDiegeticStereo = true; return true; }
+        }
+        return false;
+    }
+
+    private static int S16(byte[] b, int o) { return (short)(b[o] | (b[o + 1] << 8)); }
+    private static int Clip16(float v)
+    {
+        // (int)Math.Round(NaN or +/-Infinity) is int.MinValue, which would turn into a full-scale click.
+        if (float.IsNaN(v)) return 0;
+        if (v >= 32767.0f) return 32767;
+        if (v <= -32768.0f) return -32768;
+        int s = (int)Math.Round(v);
+        return s > 32767 ? 32767 : (s < -32768 ? -32768 : s);
+    }
+	private static float ReadAmbisonicSample(byte[] pcm, int offset, bool isFloat)
+	{
+		if (isFloat)
+			return BitConverter.ToSingle(pcm, offset);
+
+		return S16(pcm, offset) / 32768.0f;
+	}
+
+    // RFC 8486 section 4 stereo downmix (Figures 5 and 6).
+    // pcm is interleaved 16-bit with the compact channel set [W][Y if order >= 1][Ls Rs if non-diegetic stereo]:
+    //   no stereo : L = 0.5 W + 0.5 Y                R = 0.5 W - 0.5 Y
+    //   stereo    : L = 0.25 W + 0.25 Y + 0.5 Ls     R = 0.25 W - 0.25 Y + 0.5 Rs
+    // Higher-order components (ACN 2 and up) have zero weight, so they are never decoded or stored.
+    private static byte[] DownmixAmbisonicsToStereo(byte[] pcm, bool hasY, bool hasStereo, bool isFloat)
+	{
+		int cc = 1 + (hasY ? 1 : 0) + (hasStereo ? 2 : 0);
+		int bytesPerSample = isFloat ? 4 : 2;
+
+		if (pcm == null || (pcm.Length % (cc * bytesPerSample)) != 0)
+			throw new InvalidDataException("invalid Ambisonic PCM buffer");
+
+		int frames = pcm.Length / (cc * bytesPerSample);
+		byte[] output = new byte[frames * 4];
+
+		for (int f = 0; f < frames; f++)
+		{
+			int o = f * cc * bytesPerSample;
+			float w = ReadAmbisonicSample(pcm, o, isFloat);
+			float y = hasY ? ReadAmbisonicSample(pcm, o + bytesPerSample, isFloat) : 0.0f;
+
+			float left, right;
+
+			if (hasStereo)
+			{
+				float ls = ReadAmbisonicSample(pcm, o + (cc - 2) * bytesPerSample, isFloat);
+				float rs = ReadAmbisonicSample(pcm, o + (cc - 1) * bytesPerSample, isFloat);
+
+				left = 0.25f * w + 0.25f * y + 0.5f * ls;
+				right = 0.25f * w - 0.25f * y + 0.5f * rs;
+			}
+			else if (hasY)
+			{
+				left = 0.5f * w + 0.5f * y;
+				right = 0.5f * w - 0.5f * y;
+			}
+			else
+			{
+				left = w;
+				right = w;
+			}
+
+			int l = Clip16(left * 32768.0f);
+			int r = Clip16(right * 32768.0f);
+			int d = f * 4;
+
+			output[d] = (byte)(l & 0xFF);
+			output[d + 1] = (byte)((l >> 8) & 0xFF);
+			output[d + 2] = (byte)(r & 0xFF);
+			output[d + 3] = (byte)((r >> 8) & 0xFF);
+		}
+
+		return output;
+	}
+
+    // Drops encoder pre-skip and trailing padding (final granule position, 48 kHz frames).
+    private static byte[] TrimPcm(byte[] all, int frameBytes, int preSkip, long eosGranule)
+    {
+        long audible = eosGranule >= 0 ? Math.Max(0, eosGranule - preSkip) : -1;
+        return TrimPcmFrames(all, frameBytes, preSkip, audible);
+    }
+
+    // Removes the first skipFrames frames and keeps at most audibleFrames frames after that (-1 = no limit).
+    private static byte[] TrimPcmFrames(byte[] all, int frameBytes, long skipFrames, long audibleFrames)
+    {
+        long total = all.Length;
+        long start = Math.Min(total, Math.Max(0, skipFrames) * frameBytes);
+        long end = total;
+        if (audibleFrames >= 0 && start + audibleFrames * frameBytes < end) end = start + audibleFrames * frameBytes;
+        long len = end - start;
+        if (len <= 0) return null;
+        byte[] pcm = new byte[len];
+        Buffer.BlockCopy(all, (int)start, pcm, 0, (int)len);
+        return pcm;
+    }
+
+    public static string Decode(string path, out byte[] pcm, out int channels, out int rate, out int channelMask)
+    {
+        pcm = null; channels = 0; rate = 0; channelMask = 0;
+        bool started = false; IntPtr[] mfts = null;
+        try
+        {
+            int hr0 = MFStartup(MF_VERSION, 0);
+            if (hr0 < 0) return "Media Foundation startup failed: 0x" + hr0.ToString("X8");
+            started = true;
+
+            using (FileStream fin = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 65536))
+            {
+                OggPacketReader ogg = new OggPacketReader(new BufferedStream(fin, 65536));
+                byte[] head = ogg.NextPacket();
+                if (head == null) return "empty or invalid Ogg file";
+                if (head.Length < 19 || Encoding.ASCII.GetString(head, 0, 8) != "OpusHead") return "file does not contain Opus audio";
+                // RFC 7845 5.1: the upper four bits are the major version
+                if ((head[8] >> 4) != 0) return "unsupported Opus header version " + head[8];
+                int ch = head[9];
+                int preSkip = head[10] | head[11] << 8;
+                int gainQ8 = (short)(head[16] | head[17] << 8);
+                int family = head[18];
+                if (family == 255)
+                    return "Opus mapping family 255 uses discrete channels with no defined speaker positions; playback is unsupported";
+
+                int N, M; byte[] map = null;
+                int ambi = 0; bool stereoNd = false;
+                bool ambisonic = (family == 2 || family == 3);
+                if (family == 0)
+                {
+                    if (ch < 1 || ch > 2) return "invalid Opus header (family 0 allows 1 or 2 channels)";
+                    N = 1; M = ch == 2 ? 1 : 0; map = ch == 1 ? new byte[] { 0 } : new byte[] { 0, 1 };
+                }
+                else if (family == 1 || family == 2)
+                {
+                    if (family == 1 && (ch < 1 || ch > 8)) return "only 1 to 8 Opus surround channels can be played (found " + ch + ")";
+                    if (family == 2 && !AmbisonicsLayout(ch, out ambi, out stereoNd))
+                        return "invalid Opus Ambisonics channel count " + ch + " (allowed: (n+1)^2 or (n+1)^2+2, n = 0..14)";
+                    if (head.Length < 21 + ch) return "truncated Opus channel mapping table";
+                    N = head[19]; M = head[20];
+                    if (N < 1 || M > N) return "invalid Opus stream counts";
+                    map = new byte[ch]; Array.Copy(head, 21, map, 0, ch);
+                    for (int i = 0; i < ch; i++) if (map[i] != 255 && map[i] >= N + M) return "invalid Opus channel mapping";
+                }
+                else if (family == 3)
+                {
+                    if (!AmbisonicsLayout(ch, out ambi, out stereoNd))
+                        return "invalid Opus Ambisonics channel count " + ch + " (allowed: (n+1)^2 or (n+1)^2+2, n = 0..14)";
+                    if (head.Length < 21) return "truncated Opus channel mapping table";
+                    N = head[19]; M = head[20];
+                    if (N < 1 || M > N) return "invalid Opus stream counts";
+                    if (head.Length < 21 + 2 * (N + M) * ch) return "truncated Opus demixing matrix";
+                }
+                else return "unsupported Opus channel mapping family " + family;
+
+                byte[] tags = ogg.NextPacket();
+                if (tags == null || tags.Length < 8 || Encoding.ASCII.GetString(tags, 0, 8) != "OpusTags") return "missing OpusTags header";
+
+                // Ambisonics: only W, Y (and Ls/Rs) have non-zero weight in the stereo downmix, so work out
+                // which decoded channels (and therefore which streams) are actually needed.
+                int rows = 0; int[][] rowJ = null; float[][] rowW = null;
+                bool[] need = new bool[N];
+                if (!ambisonic) { for (int i = 0; i < N; i++) need[i] = true; }
+                else
+                {
+                    rows = (ambi > 1 ? 2 : 1) + (stereoNd ? 2 : 0);
+                    int[] rowCh = new int[rows]; int rr = 0;
+                    rowCh[rr++] = 0;
+                    if (ambi > 1) rowCh[rr++] = 1;
+                    if (stereoNd) { rowCh[rr++] = ambi; rowCh[rr++] = ambi + 1; }
+                    rowJ = new int[rows][]; rowW = new float[rows][];
+                    int K = N + M;
+                    for (int r = 0; r < rows; r++)
+                    {
+                        if (family == 2)
+                        {
+                            int j = map[rowCh[r]];
+                            if (j == 255) { rowJ[r] = new int[0]; rowW[r] = new float[0]; }
+                            else { rowJ[r] = new int[] { j }; rowW[r] = new float[] { 1.0f }; }
+                        }
+                        else
+                        {
+                            // Family 3: S = D X, D has C rows and K columns, stored column-major as Q15.
+                            List<int> js = new List<int>(); List<float> ws = new List<float>();
+                            for (int k = 0; k < K; k++)
+                            {
+                                int v = S16(head, 21 + 2 * (k * ch + rowCh[r]));
+                                if (v != 0) { js.Add(k); ws.Add(v / 32768.0f); }
+                            }
+                            rowJ[r] = js.ToArray(); rowW[r] = ws.ToArray();
+                        }
+                        for (int e = 0; e < rowJ[r].Length; e++)
+                        {
+                            int j = rowJ[r][e];
+                            need[j < 2 * M ? j / 2 : j - M] = true;
+                        }
+                    }
+                    bool any = false;
+                    for (int i = 0; i < N; i++) any |= need[i];
+                    if (!any) need[0] = true;   // every needed channel is silent; still decode one stream for timing
+                }
+                int ref0 = 0;
+                while (!need[ref0]) ref0++;
+
+                mfts = new IntPtr[N];
+                bool[] isFloat = new bool[N];
+                MemoryStream[] outs = new MemoryStream[N];
+                int[] sch = new int[N];
+                for (int i = 0; i < N; i++)
+                {
+                    sch[i] = i < M ? 2 : 1;
+                    if (!need[i]) continue;
+                    outs[i] = new MemoryStream();
+                    // Pre-skip 0: the decoder must not trim anything itself (its own trimming leaves a click after the first packet).
+                    mfts[i] = OpenStream(sch[i], 0, out isFloat[i]);
+                }
+
+                long totalIn = 0; int dummy = 0;
+                byte[] p; bool stop = false;
+                while (!stop && (p = ogg.NextPacket()) != null)
+                {
+                    if (p.Length == 0) continue;
+                    byte[] rest = p; int n = 0;
+                    for (int i = 0; i < N && !stop; i++)
+                    {
+                        byte[] std;
+                        if (i < N - 1)
+                        {
+                            if (!SplitSelfDelimited(rest, out std, out rest)) { if (outs[ref0].Length > 0) { stop = true; break; } return "corrupt Opus multistream packet"; }
+                        }
+                        else std = rest;
+                        if (i == 0) n = PacketSamples(std);
+                        if (!need[i]) continue;
+                        IntPtr sample = MakeInputSample(std, totalIn, n);
+                        try
+                        {
+                            int hr = Fn<D_ProcIn>(mfts[i], 24)(mfts[i], 0, sample, 0);
+                            if (hr < 0) { if (outs[ref0].Length > 0) { stop = true; break; } Hr(hr, "ProcessInput"); }
+                        }
+                        finally { Release(sample); }
+                        Drain(mfts[i], outs[i], ref isFloat[i], 1.0f, ref dummy);
+                    }
+                    totalIn += n;
+                }
+                for (int i = 0; i < N; i++)
+                {
+                    if (!need[i]) continue;
+                    Hr(Fn<D_Message>(mfts[i], 23)(mfts[i], 1, IntPtr.Zero), "DRAIN");
+                    Drain(mfts[i], outs[i], ref isFloat[i], 1.0f, ref dummy);
+                }
+
+                long frames = long.MaxValue;
+                for (int i = 0; i < N; i++) if (need[i]) frames = Math.Min(frames, outs[i].Length / (2 * sch[i]));
+                if (frames <= 0) return "no audio data decoded";
+                // The Windows decoder removes the pre-skip announced in the header by itself. Measure how many
+                // frames it really dropped (input samples - output frames) and only trim what is left, so the
+                // pre-skip is removed exactly once whichever way the decoder behaves.
+                //long mftSkipped = Math.Max(0, Math.Min((long)preSkip, totalIn - frames));
+                //long remainingSkip = preSkip - mftSkipped;
+				long remainingSkip = preSkip;
+                long audibleFrames = ogg.EosGranule >= 0 ? Math.Max(0, ogg.EosGranule - preSkip) : -1;
+                int outCh = ambisonic ? rows : ch;
+                if (frames * outCh * 2 > Int32.MaxValue) return "decoded audio is too large for in-memory playback";
+                byte[][] buf = new byte[N][];
+                for (int i = 0; i < N; i++) if (need[i]) buf[i] = outs[i].GetBuffer();
+                float gain = (float)Math.Pow(10.0, gainQ8 / (20.0 * 256.0));
+                bool applyGain = Math.Abs(gain - 1.0f) > 0.0001f;
+                byte[] all = new byte[frames * outCh * 2];
+
+                if (!ambisonic)
+                {
+                    // Mix the decoded streams into the output channel order.
+                    int[] perm = family == 1 ? VorbisToWave(ch) : null;
+                    for (int o = 0; o < ch; o++)
+                    {
+                        int m = map[perm != null ? perm[o] : o];
+                        if (m == 255) continue;   // silent channel
+                        int st, sc;
+                        if (m < 2 * M) { st = m / 2; sc = m % 2; } else { st = m - M; sc = 0; }
+                        byte[] src = buf[st]; int sstep = sch[st] * 2;
+                        for (long f = 0; f < frames; f++)
+                        {
+                            long si = f * sstep + sc * 2, di = (f * ch + o) * 2;
+                            if (!applyGain) { all[di] = src[si]; all[di + 1] = src[si + 1]; }
+                            else
+                            {
+                                int s = Clip16((short)(src[si] | src[si + 1] << 8) * gain);
+                                all[di] = (byte)(s & 0xFF); all[di + 1] = (byte)((s >> 8) & 0xFF);
+                            }
+                        }
+                    }
+                    byte[] trimmed = TrimPcmFrames(all, ch * 2, remainingSkip, audibleFrames);
+                    if (trimmed == null) return "no audio data decoded";
+                    pcm = trimmed; channels = ch; channelMask = WaveMask(ch);
+                }
+                else
+                {
+                    // Build the compact [W][Y][Ls Rs] buffer from the decoded channels (family 2: a channel pick,
+                    // family 3: a Q15 matrix row), then apply the RFC 8486 stereo downmix.
+                    for (int r = 0; r < rows; r++)
+                    {
+                        int cnt = rowJ[r].Length;
+                        int[] st = new int[cnt], off = new int[cnt], step = new int[cnt];
+                        for (int e = 0; e < cnt; e++)
+                        {
+                            int j = rowJ[r][e];
+                            if (j < 2 * M) { st[e] = j / 2; off[e] = (j % 2) * 2; } else { st[e] = j - M; off[e] = 0; }
+                            step[e] = sch[st[e]] * 2;
+                        }
+                        for (long f = 0; f < frames; f++)
+                        {
+                            float acc = 0.0f;
+                            for (int e = 0; e < cnt; e++)
+                            {
+                                byte[] src = buf[st[e]]; long si = f * step[e] + off[e];
+                                acc += rowW[r][e] * (short)(src[si] | src[si + 1] << 8);
+                            }
+                            int s = Clip16(applyGain ? acc * gain : acc);
+                            long di = (f * rows + r) * 2;
+                            all[di] = (byte)(s & 0xFF); all[di + 1] = (byte)((s >> 8) & 0xFF);
+                        }
+                    }
+                    byte[] trimmed = TrimPcmFrames(all, rows * 2, remainingSkip, audibleFrames);
+                    if (trimmed == null) return "no audio data decoded";
+                    if (ch == 1) { pcm = trimmed; channels = 1; }
+                    else { pcm = DownmixAmbisonicsToStereo(trimmed, ambi > 1, stereoNd, false); channels = 2; }
+                    channelMask = 0;
+                }
+                rate = 48000;
+                return null;
+            }
+        }
+        catch (Exception ex) { pcm = null; return "Opus: " + ex.Message; }
+        finally
+        {
+            if (mfts != null)
+            {
+                for (int i = 0; i < mfts.Length; i++)
+                {
+                    if (mfts[i] == IntPtr.Zero) continue;
+                    try { Fn<D_Message>(mfts[i], 23)(mfts[i], 0x10000002, IntPtr.Zero); } catch { }
+                    Release(mfts[i]);
+                }
+            }
+            if (started) MFShutdown();
+        }
+    }
+
+    private static IntPtr MakeInputSample(byte[] packet, long startSamples, int nSamples)
+    {
+        IntPtr buf; Hr(MFCreateMemoryBuffer(packet.Length, out buf), "MFCreateMemoryBuffer");
+        IntPtr sample = IntPtr.Zero;
+        try
+        {
+            IntPtr data; int max, cur;
+            Hr(Fn<D_Lock>(buf, 3)(buf, out data, out max, out cur), "buffer Lock");
+            Marshal.Copy(packet, 0, data, packet.Length);
+            Fn<D_Unlock>(buf, 4)(buf);
+            Hr(Fn<D_SetLen>(buf, 6)(buf, packet.Length), "SetCurrentLength");
+            Hr(MFCreateSample(out sample), "MFCreateSample");
+            Hr(Fn<D_AddBuf>(sample, 42)(sample, buf), "AddBuffer");
+            Fn<D_I64>(sample, 36)(sample, startSamples * 10000000L / 48000L);
+            if (nSamples > 0) Fn<D_I64>(sample, 38)(sample, nSamples * 10000000L / 48000L);
+            return sample;
+        }
+        catch { Release(sample); throw; }
+        finally { Release(buf); }
+    }
+
+    // Pulls every available output sample and appends it as 16-bit little-endian PCM.
+    private static void Drain(IntPtr mft, MemoryStream fout, ref bool isFloat, float gain, ref int outCh)
+    {
+        OutputStreamInfo info; Hr(Fn<D_OutInfo>(mft, 7)(mft, 0, out info), "GetOutputStreamInfo");
+        bool provides = (info.Flags & 0x100) != 0;   // MFT_OUTPUT_STREAM_PROVIDES_SAMPLES
+        for (int guard = 0; guard < 100000; guard++)
+        {
+            OutputDataBuffer odb = new OutputDataBuffer();
+            IntPtr mine = IntPtr.Zero, mineBuf = IntPtr.Zero;
+            if (!provides)
+            {
+                int size = (int)Math.Max(info.Size, 192000u);
+                Hr(MFCreateSample(out mine), "MFCreateSample");
+                Hr(MFCreateMemoryBuffer(size, out mineBuf), "MFCreateMemoryBuffer");
+                Hr(Fn<D_AddBuf>(mine, 42)(mine, mineBuf), "AddBuffer");
+                odb.Sample = mine;
+            }
+            uint status;
+            int hr = Fn<D_ProcOut>(mft, 25)(mft, 0, 1, ref odb, out status);
+            try
+            {
+                if (hr == MF_E_NEED_MORE_INPUT) return;
+                if (hr == MF_E_STREAM_CHANGE) { isFloat = SelectOutput(mft); continue; }
+                Hr(hr, "ProcessOutput");
+                if (odb.Sample != IntPtr.Zero) AppendSample(odb.Sample, fout, isFloat, gain);
+            }
+            finally
+            {
+                if (provides) Release(odb.Sample);
+                Release(mineBuf); Release(mine);
+                Release(odb.Events);
+            }
+        }
+    }
+
+    private static void AppendSample(IntPtr sample, MemoryStream fout, bool isFloat, float gain)
+    {
+        IntPtr buf; Hr(Fn<D_Contig>(sample, 41)(sample, out buf), "ConvertToContiguousBuffer");
+        try
+        {
+            IntPtr data; int max, cur;
+            Hr(Fn<D_Lock>(buf, 3)(buf, out data, out max, out cur), "output Lock");
+            try
+            {
+                if (cur <= 0) return;
+                byte[] raw = new byte[cur];
+                Marshal.Copy(data, raw, 0, cur);
+                if (isFloat)
+                {
+                    int n = cur / 4; byte[] o = new byte[n * 2];
+                    for (int i = 0; i < n; i++)
+                    {
+                        float f = BitConverter.ToSingle(raw, i * 4) * gain * 32768.0f;
+                        int s = Clip16(f);
+                        //if (s > 32767) s = 32767; else if (s < -32768) s = -32768;
+                        o[i * 2] = (byte)(s & 0xFF); o[i * 2 + 1] = (byte)((s >> 8) & 0xFF);
+                    }
+                    fout.Write(o, 0, o.Length);
+                }
+                else if (Math.Abs(gain - 1.0f) > 0.0001f)
+                {
+                    int n = cur / 2;
+                    for (int i = 0; i < n; i++)
+                    {
+                        int s = (int)Math.Round((short)(raw[i * 2] | raw[i * 2 + 1] << 8) * gain);
+                        if (s > 32767) s = 32767; else if (s < -32768) s = -32768;
+                        raw[i * 2] = (byte)(s & 0xFF); raw[i * 2 + 1] = (byte)((s >> 8) & 0xFF);
+                    }
+                    fout.Write(raw, 0, n * 2);
+                }
+                else fout.Write(raw, 0, cur & ~1);
+            }
+            finally { Fn<D_Unlock>(buf, 4)(buf); }
+        }
+        finally { Release(buf); }
+    }
+}
+
 // ---- Managed audio decoders --------------------------
 public static class AudioDecoders
 {
@@ -1853,7 +2690,7 @@ public static class AudioDecoders
 
 }
 
-// Direct PCM playback for OGG Vorbis, supported AIFF/AIFF-C files, and IEEE-float WAVs.
+// Direct PCM playback for OGG Vorbis, OPUS (via the Windows Opus decoder), supported AIFF/AIFF-C files, and IEEE-float WAVs.
 // Audio is decoded or converted in memory and submitted to Windows waveOut.
 public static class DirectPcmAudioEngine
 {
@@ -1932,6 +2769,40 @@ public static class DirectPcmAudioEngine
         string error = VorbisDecoder.Decode(path, out data, out ch, out hz);
         if (error != null) throw new InvalidOperationException("Vorbis decoder: " + error);
         OpenPcm(data, ch, hz);
+    }
+    // True when the Ogg file's first packet is an OpusHead (an Opus stream stored in a .ogg file).
+    public static bool IsOggOpus(string path)
+    {
+        try
+        {
+            using (FileStream fin = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 4096))
+            {
+                OggPacketReader ogg = new OggPacketReader(new BufferedStream(fin, 4096));
+                byte[] p = ogg.NextPacket();
+                return p != null && p.Length >= 8 && Encoding.ASCII.GetString(p, 0, 8) == "OpusHead";
+            }
+        }
+        catch (Exception) { return false; }
+    }
+    public static void OpenOpus(string path)
+    {
+        byte[] data; int ch, hz, mask;
+        FormatNote = null;
+        string error = OpusMftDecoder.Decode(path, out data, out ch, out hz, out mask);
+        if (error != null) throw new InvalidOperationException(error);
+        try { OpenPcm(data, ch, hz, 16, mask); }
+        catch (Exception)
+        {
+            if (ch <= 2) throw;
+            Close();
+            OpenPcm(OpusMftDecoder.DownmixToStereo(data, ch, mask,
+                OpusMftDecoder.DownmixCenterGain,
+                OpusMftDecoder.DownmixSurroundGain,
+                OpusMftDecoder.DownmixBackCenterGain,
+                OpusMftDecoder.DownmixLfeGain,
+                OpusMftDecoder.DownmixOutputGain), 2, hz, 16, 0);
+            FormatNote = "device rejected " + ch + " channels; downmixed to stereo";
+        }
     }
     public static void OpenAiff(string path)
     {
@@ -5456,6 +6327,13 @@ catch {
     exit 1
 }
 
+# Configure only the surround-to-stereo fallback. Defaults reproduce the previous mix.
+[OpusMftDecoder]::DownmixCenterGain = [single]$OpusCenterGain
+[OpusMftDecoder]::DownmixSurroundGain = [single]$OpusSurroundGain
+[OpusMftDecoder]::DownmixBackCenterGain = [single]$OpusBackCenterGain
+[OpusMftDecoder]::DownmixLfeGain = [single]$OpusLfeGain
+[OpusMftDecoder]::DownmixOutputGain = [single]$OpusDownmixGain
+
 # ---------------------------------------------------------------------------
 # Notifications (one reusable tray icon; never blocks playback)
 # ---------------------------------------------------------------------------
@@ -5489,7 +6367,7 @@ function Show-CodecHint {
     param([string]$Ext)
     if ($global:CodecHintShown) { return }
     $hint = switch ($Ext) {
-        '.opus' { "Not currently supported" }
+        '.opus' { "Opus playback needs the Windows Media Foundation Opus decoder" }
         default { $null }
     }
     if ($hint) {
@@ -5519,7 +6397,7 @@ function Start-VideoPlayback {
 # ---------------------------------------------------------------------------
 function Get-MediaFiles {
     param([string[]]$Extensions)
-    @(Get-ChildItem -LiteralPath $MusicDir -Recurse -File -ErrorAction SilentlyContinue |
+    @(Get-ChildItem -LiteralPath $MediaDir -Recurse -File -ErrorAction SilentlyContinue |
         Where-Object { $Extensions -contains $_.Extension.ToLowerInvariant() } |
         Select-Object -ExpandProperty FullName)
 }
@@ -5559,7 +6437,7 @@ function Resolve-MediaPath {
     if ([string]::IsNullOrWhiteSpace($Text)) { return $null }
 
     $candidates = @($Text)
-    try { $candidates += (Join-Path $MusicDir $Text) } catch { }
+    try { $candidates += (Join-Path $MediaDir $Text) } catch { }
     foreach ($cand in $candidates) {
         try {
             if (Test-Path -LiteralPath $cand -PathType Leaf) { return (Resolve-Path -LiteralPath $cand).Path }
@@ -5602,37 +6480,37 @@ function Start-VideoMode {
 # Audio mode
 # ---------------------------------------------------------------------------
 function Start-AudioMode {
-$SongArg = $global:AudioSearchArg
+$TrackArg = $global:AudioSearchArg
 
-# Load songs
-$global:Songs = @(Get-AudioMediaFiles)
+# Load tracks
+$global:Tracks = @(Get-AudioMediaFiles)
 
-if (-not $global:Songs -and -not $global:AudioDirectFile) {
-    Write-Host "No audio files found under $MusicDir" -ForegroundColor Yellow
+if (-not $global:Tracks -and -not $global:AudioDirectFile) {
+    Write-Host "No audio files found under $MediaDir" -ForegroundColor Yellow
     return
 }
 
-$global:CliSongTarget = $null
-if ($global:AudioDirectFile) { $global:CliSongTarget = $global:AudioDirectFile }
+$global:CliTrackTarget = $null
+if ($global:AudioDirectFile) { $global:CliTrackTarget = $global:AudioDirectFile }
 
 
-if (-not [string]::IsNullOrWhiteSpace($SongArg)) {
-    $results = $global:Songs | Where-Object {
-        (Test-NameMatch $_ $SongArg)
+if (-not [string]::IsNullOrWhiteSpace($TrackArg)) {
+    $results = $global:Tracks | Where-Object {
+        (Test-NameMatch $_ $TrackArg)
     }
 
     if (-not $results) {
-        Write-Host "No songs found matching '$SongArg'." -ForegroundColor Red
+        Write-Host "No tracks found matching '$TrackArg'." -ForegroundColor Red
         return
     }
 
     $list = @($results)
 
     if ($list.Count -eq 1) {
-        $global:CliSongTarget = $list[0]
+        $global:CliTrackTarget = $list[0]
     } else {
         Write-Host ""
-        Write-Host "  Looking for '$SongArg' - did you mean one of these?" -ForegroundColor Yellow
+        Write-Host "  Looking for '$TrackArg' - did you mean one of these?" -ForegroundColor Yellow
         Write-Host ""
         for ($i = 0; $i -lt $list.Count; $i++) {
             Write-Host "  $($i + 1). $([System.IO.Path]::GetFileName($list[$i]))"
@@ -5652,7 +6530,7 @@ if (-not [string]::IsNullOrWhiteSpace($SongArg)) {
             return
         }
 
-        $global:CliSongTarget = $list[$choiceInt - 1]
+        $global:CliTrackTarget = $list[$choiceInt - 1]
     }
 }
 
@@ -5712,7 +6590,7 @@ function Shuffle-Queue {
 
     $global:PreSearchFile = $null
 
-    $global:Queue       = @($global:Songs | Sort-Object { Get-Random })
+    $global:Queue       = @($global:Tracks | Sort-Object { Get-Random })
     $global:Index       = 0
     $global:CursorIndex = 0
 
@@ -5808,7 +6686,7 @@ function Open-Navigator {
 
                 if (-not $query) { break }
 
-                $results = $global:Songs | Where-Object {
+                $results = $global:Tracks | Where-Object {
                     (Test-NameMatch $_ $query)
                 }
 
@@ -5846,7 +6724,7 @@ function Open-Navigator {
 
                 if ($addOnly) {
                     if ($global:Queue -contains $chosen) {
-                        Write-Host "  Song already in queue." -ForegroundColor Yellow
+                        Write-Host "  Track already in queue." -ForegroundColor Yellow
                         Start-Sleep -Milliseconds 800
                         break
                     }
@@ -5877,7 +6755,7 @@ function Open-Navigator {
                 Write-Host "Controls:"
                 Write-Host "  N = Next       | B = Previous  | P = Pause/Play"
                 Write-Host "  S = Shuffle    | Q = View Queue | QQ = Navigate | F = Search"
-                Write-Host "  L = Toggle Loop (queue) | R = Toggle Repeat (current song)"
+                Write-Host "  L = Toggle Loop (queue) | R = Toggle Repeat (current track)"
                 Write-Host "  < / > = Seek -/+ 5s | + = Volume Up  | - = Volume Down"
                 Write-Host "  X = Exit"
                 Write-Host ""
@@ -5969,7 +6847,10 @@ function Play-Current {
 
     if ($ext -eq '.ogg' -or $ext -eq '.aiff' -or $ext -eq '.aif' -or $ext -eq '.aifc') {
         try {
-            if ($ext -eq '.ogg') {
+            if ($ext -eq '.ogg' -and [DirectPcmAudioEngine]::IsOggOpus($file)) {
+                # Opus stored in an .ogg container
+                [DirectPcmAudioEngine]::OpenOpus($file)
+            } elseif ($ext -eq '.ogg') {
                 #Write-Host "  Decoding OGG Vorbis directly to memory..." -ForegroundColor DarkCyan
                 [DirectPcmAudioEngine]::Open($file)
             } else {
@@ -6006,6 +6887,28 @@ function Play-Current {
             }
         }
         return
+    }
+
+    if ($ext -eq '.opus') {
+        try {
+            [DirectPcmAudioEngine]::OpenOpus($file)
+            $global:Alias = 'DirectPCM'
+            $global:Paused = $false
+            $global:AudioHasPlayed = $true
+            $global:PlayStartedAt = [DateTime]::UtcNow
+            $global:ArrowSteps = 0
+            Update-KeyBuffer
+            $global:SeekEnabled = $true
+            Set-PlayerVolume $global:Volume $true
+            return
+        }
+        catch {
+            [DirectPcmAudioEngine]::Close()
+            $global:Alias = $null
+            Write-Host "  Could not decode/play Opus: $($_.Exception.Message)" -ForegroundColor Red
+            Show-CodecHint '.opus'
+            return
+        }
     }
 
     if ($ext -eq '.caf' -and -not (Test-AlacFile $file) -and -not [DirectPcmAudioEngine]::IsCafAac($file)) {
@@ -6166,7 +7069,7 @@ function Toggle-Loop {
 function Toggle-Repeat {
     $global:RepeatOne = -not $global:RepeatOne
     $status = if ($global:RepeatOne) { "ON" } else { "OFF" }
-    Write-Host "`n  Repeat current song: $status" -ForegroundColor DarkCyan
+    Write-Host "`n  Repeat current track: $status" -ForegroundColor DarkCyan
 }
 
 function Next-Track {
@@ -6215,7 +7118,7 @@ function Search-And-Play {
         return
     }
 
-    $results = $global:Songs | Where-Object {
+    $results = $global:Tracks | Where-Object {
         (Test-NameMatch $_ $query)
     }
 
@@ -6255,7 +7158,7 @@ function Search-And-Play {
 
     if ($addOnly) {
         if ($global:Queue -contains $chosen) {
-            Write-Host "  Song already in queue." -ForegroundColor Yellow
+            Write-Host "  Track already in queue." -ForegroundColor Yellow
         } else {
             # Append without replacing the queue or changing the current track.
             $global:Queue = @($global:Queue) + @($chosen)
@@ -6280,7 +7183,7 @@ function Search-And-Play {
     $global:LoopMode  = $false
     $global:RepeatOne = $false
 
-    Write-Host "  [Search mode: playing single song]" -ForegroundColor DarkYellow
+    Write-Host "  [Search mode: playing single track]" -ForegroundColor DarkYellow
     Play-Current
 }
 
@@ -6297,10 +7200,10 @@ function Start-EndOfQueueCountdown {
     $global:WaitingForLoop = $true
 
     if ($global:Queue.Count -eq 1) {
-        $songName = [System.IO.Path]::GetFileName($global:Queue[0])
-        Write-Host "`nFinished: $songName" -ForegroundColor DarkYellow
-        Write-Host "Press L to replay this song, or exiting in..." -ForegroundColor Yellow
-        Show-Notification "Song Finished" "Press L to replay, or player exits in 5 seconds."
+        $trackName = [System.IO.Path]::GetFileName($global:Queue[0])
+        Write-Host "`nFinished: $trackName" -ForegroundColor DarkYellow
+        Write-Host "Press L to replay this track, or exiting in..." -ForegroundColor Yellow
+        Show-Notification "Track Finished" "Press L to replay, or player exits in 5 seconds."
     } else {
         Write-Host "`nQueue finished. Press L to loop, or exiting in..." -ForegroundColor Yellow
         Show-Notification "Queue Finished" "Press L to loop, or player exits in 5 seconds."
@@ -6317,7 +7220,7 @@ function Start-EndOfQueueCountdown {
                     $global:Index           = 0
                     $global:WaitingForLoop  = $false
                     if ($global:Queue.Count -eq 1) {
-                        Write-Host "  Replaying song..." -ForegroundColor Green
+                        Write-Host "  Replaying track..." -ForegroundColor Green
                     } else {
                         Write-Host "  Looping queue from start!" -ForegroundColor Green
                     }
@@ -6376,15 +7279,15 @@ $global:LetterQueue   = New-Object System.Collections.Queue
 [void][NativeMfAudioEngine]::SetVolume($global:Volume)
 Shuffle-Queue
 
-if ($global:CliSongTarget) {
+if ($global:CliTrackTarget) {
     $global:PreSearchQueue = @($global:Queue)
     $global:PreSearchIndex = 0
     $global:SearchMode     = $true
-    $global:Queue          = @($global:CliSongTarget)
+    $global:Queue          = @($global:CliTrackTarget)
     $global:Index          = 0
     $global:LoopMode       = $false
     $global:RepeatOne      = $false
-    Write-Host "  [Search mode: playing single song]" -ForegroundColor DarkYellow
+    Write-Host "  [Search mode: playing single track]" -ForegroundColor DarkYellow
 }
 
 Show-Queue
@@ -6393,7 +7296,7 @@ Play-Current
 Write-Host "Controls:"
 Write-Host "  N = Next       | B = Previous  | P = Pause/Play"
 Write-Host "  S = Shuffle    | Q = View Queue | QQ = Navigate | F = Search"
-Write-Host "  L = Toggle Loop (queue) | R = Toggle Repeat (current song)"
+Write-Host "  L = Toggle Loop (queue) | R = Toggle Repeat (current track)"
 Write-Host "  < / > = Seek -/+ 5s | + = Volume Up  | - = Volume Down"
 Write-Host "  X = Exit"
 Write-Host "  (Loop and Repeat are OFF by default.)"
@@ -6482,7 +7385,7 @@ while ($global:Running) {
         }
     }
 
-    # Auto-next when song ends
+    # Auto-next when track ends
     if (-not $global:WaitingForLoop -and $global:Alias) {
         $mediaState = 0
         try {
@@ -6579,14 +7482,14 @@ try {
         Write-Host "====================================" -ForegroundColor DarkCyan
         Write-Host "   WINDOWS PS1 MEDIA PLAYER CLI" -ForegroundColor Cyan
         Write-Host "====================================" -ForegroundColor DarkCyan
-        Write-Host "  1. Audio  (MP3 / WAV / FLAC / M4A / M4B / AAC / WMA / OGG / AIFF / AIF / AIFC / ALAC / CAF)"
+        Write-Host "  1. Audio  (MP3 / WAV / FLAC / M4A / M4B / AAC / WMA / OGG / OPUS / AIFF / AIF / AIFC / ALAC / CAF)"
         Write-Host "  2. Video  (GUI window; also opens any audio file)"
         Write-Host "  0. Exit"
         Write-Host ""
         $choice = Read-Host "Select a mode"
         switch ($choice) {
             '1' {
-                $global:AudioSearchArg = Read-Host "Optional song-name search (Enter for full library)"
+                $global:AudioSearchArg = Read-Host "Optional track-name search (Enter for full library)"
                 if ([string]::IsNullOrWhiteSpace($global:AudioSearchArg)) { $global:AudioSearchArg = $null }
                 Start-AudioMode
                 $global:AudioSearchArg = $null
@@ -6605,4 +7508,3 @@ try {
 finally {
     Remove-NotifyIcon
 }
-
