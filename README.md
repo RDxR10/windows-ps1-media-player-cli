@@ -37,13 +37,22 @@ powershell -ep bypass -f .\play.ps1 'filename.opus' -OpusCenterGain 1 -OpusSurro
 
 All gain parameters are optional and use the following defaults:
 
-| Parameter | Default | Range |
-|---|---:|---:|
-| `-OpusCenterGain` | 0.707 | 0–2 |
-| `-OpusSurroundGain` | 0.707 | 0–2 |
-| `-OpusBackCenterGain` | 0.5 | 0–2 |
-| `-OpusLfeGain` | 0 | 0–2 |
-| `-OpusDownmixGain` | 0.45 | 0–1 |
+<table width="100%">
+  <thead>
+    <tr>
+      <th align="left">Parameter</th>
+      <th align="right">Default</th>
+      <th align="right">Range</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr><td><code>-OpusCenterGain</code></td><td align="right">0.707</td><td align="right">0–2</td></tr>
+    <tr><td><code>-OpusSurroundGain</code></td><td align="right">0.707</td><td align="right">0–2</td></tr>
+    <tr><td><code>-OpusBackCenterGain</code></td><td align="right">0.5</td><td align="right">0–2</td></tr>
+    <tr><td><code>-OpusLfeGain</code></td><td align="right">0</td><td align="right">0–2</td></tr>
+    <tr><td><code>-OpusDownmixGain</code></td><td align="right">0.45</td><td align="right">0–1</td></tr>
+  </tbody>
+</table>
 
 These settings apply to the stereo downmix fallback for multichannel Opus audio. They do not affect native multichannel playback or Ambisonics decoding.
 
