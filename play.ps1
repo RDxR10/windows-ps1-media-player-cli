@@ -3256,8 +3256,6 @@ public static class OggFlacRemuxer
                     return "Ogg file does not contain a supported Ogg FLAC stream";
 
                 int headerPackets = (first[7] << 8) | first[8];
-                if (headerPackets < 0 || headerPackets > 1024)
-                    return "Ogg FLAC contains an invalid metadata packet count";
 
                 // The first native FLAC metadata block must be STREAMINFO (34 bytes).
                 if ((first[13] & 0x7F) != 0 ||
@@ -3272,13 +3270,30 @@ public static class OggFlacRemuxer
                 output.Write(nativeHeader, 0, nativeHeader.Length);
 
                 // The mapping's count is the number of metadata packets after packet 1.
-                for (int i = 0; i < headerPackets; i++)
-                {
-                    byte[] metadata = ogg.NextPacket();
-                    if (metadata == null || metadata.Length < 4)
-                        return "Ogg FLAC metadata is incomplete";
-                    output.Write(metadata, 0, metadata.Length);
-                }
+				// A count of zero means the number is unknown, so use the last-block flag.
+				bool lastMetadataBlock = (first[13] & 0x80) != 0;
+				int metadataPackets = 0;
+
+				while (!lastMetadataBlock && (headerPackets == 0 || metadataPackets < headerPackets))
+				{
+					byte[] metadata = ogg.NextPacket();
+
+					if (metadata == null || metadata.Length < 4)
+						return "Ogg FLAC metadata is incomplete";
+					int blockType = metadata[0] & 0x7F;
+					int blockLength = (metadata[1] << 16) | (metadata[2] << 8) | metadata[3];
+					if (blockType == 127 || blockLength != metadata.Length - 4)
+						return "Ogg FLAC contains an invalid metadata block";
+
+					lastMetadataBlock = (metadata[0] & 0x80) != 0;
+
+					output.Write(metadata, 0, metadata.Length);
+					metadataPackets++;
+				}
+
+				if (!lastMetadataBlock ||
+					(headerPackets != 0 && metadataPackets != headerPackets))
+					return "Ogg FLAC metadata is incomplete";
 
                 int audioPackets = 0;
                 byte[] packet;
