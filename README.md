@@ -60,7 +60,7 @@ These settings apply to the stereo downmix fallback for multichannel Opus audio.
 - **Loop Mode:** Enable continuous playback.
 - **Auto Exit:** Automatically exit after a directly searched track finishes.
 - **Queue Management:** Search for tracks and add them to the queue without interrupting current playback while in Navigator View.
-- **Single Song Play/Lazy Play:** Pass a track name as an argument to play it directly. Partial name matching is supported.
+- **Single Track Play/Lazy Play:** Pass a track name as an argument to play it directly. Partial name matching is supported.
 - **Seeking:** Seek forward and backward by 5 seconds using the Left/Right arrow keys, whether playback is active or paused.
 
 ### Video 
