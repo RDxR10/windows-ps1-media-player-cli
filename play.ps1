@@ -3218,6 +3218,116 @@ internal class OggPacketReader
     }
 }
 
+// ---- Ogg FLAC container remuxing ----
+// Ogg FLAC carries ordinary FLAC metadata and frames in Ogg packets. Rebuild
+// the native FLAC stream so the existing Media Foundation playback path can open it.
+public static class OggFlacRemuxer
+{
+    public static bool IsOggFlac(string inputPath)
+    {
+        try
+        {
+            using (FileStream input = new FileStream(inputPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                OggPacketReader ogg = new OggPacketReader(input);
+                byte[] first = ogg.NextPacket();
+                return first != null && first.Length >= 13 && first[0] == 0x7F &&
+                    Encoding.ASCII.GetString(first, 1, 4) == "FLAC";
+            }
+        }
+        catch { return false; }
+    }
+
+    public static string Remux(string inputPath, string outputPath)
+    {
+        try
+        {
+            using (FileStream input = new FileStream(inputPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                OggPacketReader ogg = new OggPacketReader(input);
+                using (FileStream output = new FileStream(outputPath, FileMode.Create, FileAccess.ReadWrite, FileShare.None))
+                {
+                byte[] first = ogg.NextPacket();
+                if (first == null || first.Length < 51 ||
+                    first[0] != 0x7F ||
+                    Encoding.ASCII.GetString(first, 1, 4) != "FLAC" ||
+                    first[5] != 1 || first[6] != 0 ||
+                    Encoding.ASCII.GetString(first, 9, 4) != "fLaC")
+                    return "Ogg file does not contain a supported Ogg FLAC stream";
+
+                int headerPackets = (first[7] << 8) | first[8];
+                if (headerPackets < 0 || headerPackets > 1024)
+                    return "Ogg FLAC contains an invalid metadata packet count";
+
+                // The first native FLAC metadata block must be STREAMINFO (34 bytes).
+                if ((first[13] & 0x7F) != 0 ||
+                    ((first[14] << 16) | (first[15] << 8) | first[16]) != 34)
+                    return "Ogg FLAC is missing a valid STREAMINFO block";
+
+                byte[] nativeHeader = new byte[first.Length - 9];
+                Buffer.BlockCopy(first, 9, nativeHeader, 0, nativeHeader.Length);
+
+                // Write the native FLAC header first. The EOS granule is only known
+                // after the Ogg pages have been consumed, so patch total-samples later.
+                output.Write(nativeHeader, 0, nativeHeader.Length);
+
+                // The mapping's count is the number of metadata packets after packet 1.
+                for (int i = 0; i < headerPackets; i++)
+                {
+                    byte[] metadata = ogg.NextPacket();
+                    if (metadata == null || metadata.Length < 4)
+                        return "Ogg FLAC metadata is incomplete";
+                    output.Write(metadata, 0, metadata.Length);
+                }
+
+                int audioPackets = 0;
+                byte[] packet;
+                while ((packet = ogg.NextPacket()) != null)
+                {
+                    if (packet.Length == 0) continue;
+                    output.Write(packet, 0, packet.Length);
+                    audioPackets++;
+                }
+
+                if (audioPackets == 0)
+                    return "Ogg FLAC contains no audio frames";
+
+                // Some encoders leave total-samples as zero in STREAMINFO.
+                // Ogg's EOS granule position supplies the decoded sample count.
+                long eosGranule = ogg.EosGranule;
+                if (eosGranule > 0 && eosGranule < (1L << 36))
+                {
+                    output.Position = 18; // fLaC + metadata header + STREAMINFO[10]
+                    byte[] sampleCountBytes = new byte[8];
+                    if (output.Read(sampleCountBytes, 0, 8) == 8)
+                    {
+                        ulong packed = 0;
+                        for (int i = 0; i < 8; i++) packed = (packed << 8) | sampleCountBytes[i];
+                        ulong oldCount = packed & 0xFFFFFFFFFUL;
+                        if (oldCount == 0)
+                        {
+                            packed = (packed & ~0xFFFFFFFFFUL) | (ulong)eosGranule;
+                            for (int i = 7; i >= 0; i--)
+                            {
+                                sampleCountBytes[i] = (byte)(packed & 0xFF);
+                                packed >>= 8;
+                            }
+                            output.Position = 18;
+                            output.Write(sampleCountBytes, 0, 8);
+                        }
+                    }
+                }
+                return null;
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            return "Ogg FLAC remux failed: " + ex.Message;
+        }
+    }
+}
+
 internal class VCodebook
 {
     public int Dim, Entries;
@@ -6542,6 +6652,20 @@ function Get-PlayablePath {
 
     $ext = [System.IO.Path]::GetExtension($File).ToLowerInvariant()
 
+    # Ogg FLAC uses Ogg as its container; rebuild the native FLAC stream for MFPlay.
+    if (($ext -eq '.ogg') -and [OggFlacRemuxer]::IsOggFlac($File)) {
+        $flac = Join-Path $global:TempAudioDir ([guid]::NewGuid().ToString('N') + '.flac')
+        try {
+            [void][System.IO.Directory]::CreateDirectory($global:TempAudioDir)
+            $err = [OggFlacRemuxer]::Remux($File, $flac)
+            if (-not $err) { $global:TempAudioFile = $flac; return $flac }
+            Write-Host "  $err" -ForegroundColor Red
+        }
+        catch { Write-Host "  Ogg FLAC preparation failed: $($_.Exception.Message)" -ForegroundColor Red }
+        if (Test-Path -LiteralPath $flac) { Remove-Item -LiteralPath $flac -Force -ErrorAction SilentlyContinue }
+        return $File
+    }
+
     # AAC stored in a CAF: Media Foundation cannot read the CAF container, so remux the packets to ADTS.
     if ($ext -eq '.caf' -and [DirectPcmAudioEngine]::IsCafAac($File)) {
         $adts = Join-Path $global:TempAudioDir ([guid]::NewGuid().ToString('N') + '.aac')
@@ -6846,6 +6970,35 @@ function Play-Current {
     }
 
     if ($ext -eq '.ogg' -or $ext -eq '.aiff' -or $ext -eq '.aif' -or $ext -eq '.aifc') {
+        # Ogg FLAC must be handled before the generic Ogg Vorbis/Opus path.
+        # The previous routing sent it to the Vorbis decoder and then tried the
+        # original Ogg file in MFPlay, bypassing the reconstructed FLAC stream.
+        if ($ext -eq '.ogg' -and [OggFlacRemuxer]::IsOggFlac($file)) {
+            $flacPath = Get-PlayablePath $file
+            if ($flacPath -eq $file) {
+                Write-Host "  Could not prepare Ogg FLAC for playback." -ForegroundColor Red
+                return
+            }
+            try {
+                [NativeMfAudioEngine]::Open($flacPath)
+                $global:Alias = 'MFPlayAudio'
+                [System.Windows.Forms.Application]::DoEvents()
+                Set-PlayerVolume $global:Volume $true
+                $global:Paused = $false
+                $global:AudioHasPlayed = $false
+                $global:PlayStartedAt = [DateTime]::UtcNow
+                $global:ArrowSteps = 0
+                Update-KeyBuffer
+                $global:SeekEnabled = $true
+            }
+            catch {
+                Remove-TempAudio
+                [NativeMfAudioEngine]::Close()
+                $global:Alias = $null
+                Write-Host "  Could not decode/play Ogg FLAC: $($_.Exception.Message)" -ForegroundColor Red
+            }
+            return
+        }
         try {
             if ($ext -eq '.ogg' -and [DirectPcmAudioEngine]::IsOggOpus($file)) {
                 # Opus stored in an .ogg container
