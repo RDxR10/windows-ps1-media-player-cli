@@ -11,6 +11,10 @@ This is for you if you:
 * Like having your personal media library available offline, with the flexibility to switch tracks and videos whenever needed.
 * Are fed up with ads interrupting audio and video content, or simply frustrated with streaming services (even after paying for a subscription).
 
+## OS Requirements
+
+**Fully supported:** Windows 10/11.
+
 ## Setup
 
 Drop the script in your media directory.
@@ -23,6 +27,25 @@ powershell -ep bypass -f .\play.ps1
 powershell -ep bypass -f .\play.ps1 'filename.ext'  
 powershell -ep bypass -f .\play.ps1 'path to filename.ext'  
 ```
+### Optional Opus Downmix Gains
+
+The following parameters allow you to adjust individual channel gains when multichannel Opus audio is downmixed to stereo:
+
+```powershell
+powershell -ep bypass -f .\play.ps1 'filename.opus' -OpusCenterGain 1 -OpusSurroundGain 0.8 -OpusBackCenterGain 0.5 -OpusLfeGain 0.5 -OpusDownmixGain 0.45
+```
+
+All gain parameters are optional and use the following defaults:
+
+| Parameter | Default | Range |
+|---|---:|---:|
+| `-OpusCenterGain` | 0.707 | 0–2 |
+| `-OpusSurroundGain` | 0.707 | 0–2 |
+| `-OpusBackCenterGain` | 0.5 | 0–2 |
+| `-OpusLfeGain` | 0 | 0–2 |
+| `-OpusDownmixGain` | 0.45 | 0–1 |
+
+These settings apply to the stereo downmix fallback for multichannel Opus audio. They do not affect native multichannel playback or Ambisonics decoding.
 
 ## Features
 
