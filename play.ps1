@@ -98,6 +98,183 @@ public interface IMFPMediaPlayer
 }
 
 
+[ComImport]
+[Guid("2CD2D921-C447-44A7-A13C-4ADABFC247E3")]
+[InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+public interface IMFAttributes
+{
+    [PreserveSig] int GetItem(ref Guid key, IntPtr value);
+    [PreserveSig] int GetItemType(ref Guid key, out int type);
+    [PreserveSig] int CompareItem(ref Guid key, IntPtr value, out int result);
+    [PreserveSig] int Compare(IntPtr theirs, int matchType, out int result);
+    [PreserveSig] int GetUINT32(ref Guid key, out int value);
+    [PreserveSig] int GetUINT64(ref Guid key, out ulong value);
+    [PreserveSig] int GetDouble(ref Guid key, out double value);
+    [PreserveSig] int GetGUID(ref Guid key, out Guid value);
+    [PreserveSig] int GetStringLength(ref Guid key, out int length);
+    [PreserveSig] int GetString(ref Guid key, IntPtr value, int size, out int length);
+    [PreserveSig] int GetAllocatedString(ref Guid key, out IntPtr value, out int length);
+    [PreserveSig] int GetBlobSize(ref Guid key, out int size);
+    [PreserveSig] int GetBlob(ref Guid key, IntPtr buffer, int size, out int copied);
+    [PreserveSig] int GetAllocatedBlob(ref Guid key, out IntPtr buffer, out int size);
+    [PreserveSig] int GetUnknown(ref Guid key, ref Guid iid, out IntPtr value);
+    [PreserveSig] int SetItem(ref Guid key, IntPtr value);
+    [PreserveSig] int DeleteItem(ref Guid key);
+    [PreserveSig] int DeleteAllItems();
+    [PreserveSig] int SetUINT32(ref Guid key, int value);
+    [PreserveSig] int SetUINT64(ref Guid key, ulong value);
+    [PreserveSig] int SetDouble(ref Guid key, double value);
+    [PreserveSig] int SetGUID(ref Guid key, ref Guid value);
+    [PreserveSig] int SetString(ref Guid key, [MarshalAs(UnmanagedType.LPWStr)] string value);
+    [PreserveSig] int SetBlob(ref Guid key, IntPtr buffer, int size);
+    [PreserveSig] int SetUnknown(ref Guid key, [MarshalAs(UnmanagedType.IUnknown)] object value);
+    [PreserveSig] int LockStore();
+    [PreserveSig] int UnlockStore();
+    [PreserveSig] int GetCount(out int count);
+    [PreserveSig] int GetItemByIndex(int index, out Guid key, IntPtr value);
+    [PreserveSig] int CopyAllItems(IntPtr destination);
+}
+
+[ComImport]
+[Guid("4D645ACE-26AA-4688-9BE1-DF3516990B93")]
+[InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+public interface IMFMediaEngineClassFactory
+{
+    [PreserveSig] int CreateInstance(int flags, IMFAttributes attributes, out IMFMediaEngine engine);
+    [PreserveSig] int CreateTimeRange(out IntPtr range);
+    [PreserveSig] int CreateError(out IntPtr error);
+}
+
+[ComImport]
+[Guid("98A1B0BB-03EB-4935-AE7C-93C1FA0E1C93")]
+[InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+public interface IMFMediaEngine
+{
+    [PreserveSig] int GetError(out IntPtr error);
+    [PreserveSig] int SetErrorCode(int error);
+    [PreserveSig] int SetSourceElements(IntPtr elements);
+    [PreserveSig] int SetSource([MarshalAs(UnmanagedType.BStr)] string url);
+    [PreserveSig] int GetCurrentSource(out IntPtr url);
+    [PreserveSig] ushort GetNetworkState();
+    [PreserveSig] int GetPreload();
+    [PreserveSig] int SetPreload(int preload);
+    [PreserveSig] int GetBuffered(out IntPtr buffered);
+    [PreserveSig] int Load();
+    [PreserveSig] int CanPlayType([MarshalAs(UnmanagedType.BStr)] string type, out int answer);
+    [PreserveSig] ushort GetReadyState();
+    [PreserveSig] int IsSeeking();
+    [PreserveSig] double GetCurrentTime();
+    [PreserveSig] int SetCurrentTime(double time);
+    [PreserveSig] double GetStartTime();
+    [PreserveSig] double GetDuration();
+    [PreserveSig] int IsPaused();
+    [PreserveSig] double GetDefaultPlaybackRate();
+    [PreserveSig] int SetDefaultPlaybackRate(double rate);
+    [PreserveSig] double GetPlaybackRate();
+    [PreserveSig] int SetPlaybackRate(double rate);
+    [PreserveSig] int GetPlayed(out IntPtr played);
+    [PreserveSig] int GetSeekable(out IntPtr seekable);
+    [PreserveSig] int IsEnded();
+    [PreserveSig] int GetAutoPlay();
+    [PreserveSig] int SetAutoPlay(int autoplay);
+    [PreserveSig] int GetLoop();
+    [PreserveSig] int SetLoop(int loop);
+    [PreserveSig] int Play();
+    [PreserveSig] int Pause();
+    [PreserveSig] int GetMuted();
+    [PreserveSig] int SetMuted(int muted);
+    [PreserveSig] double GetVolume();
+    [PreserveSig] int SetVolume(double volume);
+    [PreserveSig] int HasVideo();
+    [PreserveSig] int HasAudio();
+    [PreserveSig] int GetNativeVideoSize(out uint width, out uint height);
+    [PreserveSig] int GetVideoAspectRatio(out uint x, out uint y);
+    [PreserveSig] int Shutdown();
+    [PreserveSig] int TransferVideoFrame(IntPtr destination, IntPtr source, IntPtr destinationRect, IntPtr borderColor);
+    [PreserveSig] int OnVideoStreamTick(out long presentationTime);
+}
+
+[StructLayout(LayoutKind.Sequential)]
+public struct MFVideoNormalizedRect
+{
+    public float left;
+    public float top;
+    public float right;
+    public float bottom;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+public struct RECT
+{
+    public int left;
+    public int top;
+    public int right;
+    public int bottom;
+}
+
+[UnmanagedFunctionPointer(CallingConvention.StdCall)]
+public delegate int UpdateVideoStreamDelegate(
+    IntPtr self,
+    ref MFVideoNormalizedRect source,
+    ref RECT destination,
+    IntPtr borderColor
+);
+
+public static class VideoFillMath
+{
+    public static MFVideoNormalizedRect CalculateSourceRect(
+        uint videoWidth, uint videoHeight, int targetWidth, int targetHeight)
+    {
+        if (videoWidth == 0 || videoHeight == 0 || targetWidth <= 0 || targetHeight <= 0)
+            throw new ArgumentOutOfRangeException("Video and target dimensions must be positive.");
+
+        double sourceAspect = (double)videoWidth / videoHeight;
+        double targetAspect = (double)targetWidth / targetHeight;
+        MFVideoNormalizedRect source = new MFVideoNormalizedRect
+        {
+            left = 0f, top = 0f, right = 1f, bottom = 1f
+        };
+
+        if (sourceAspect > targetAspect)
+        {
+            float visibleWidth = (float)(targetAspect / sourceAspect);
+            source.left = (1f - visibleWidth) / 2f;
+            source.right = 1f - source.left;
+        }
+        else if (sourceAspect < targetAspect)
+        {
+            float visibleHeight = (float)(sourceAspect / targetAspect);
+            source.top = (1f - visibleHeight) / 2f;
+            source.bottom = 1f - source.top;
+        }
+        return source;
+    }
+}
+
+[Guid("FEE7C112-E776-42B5-9BBF-0048524E2BD5")]
+[InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+[ComVisible(true)]
+public interface IMFMediaEngineNotify
+{
+    [PreserveSig] int EventNotify(int eventCode, UIntPtr param1, int param2);
+}
+
+[ComVisible(true)]
+[ClassInterface(ClassInterfaceType.None)]
+public sealed class MediaEngineNotify : IMFMediaEngineNotify
+{
+    private NativeMfPlayer owner;
+    public MediaEngineNotify(NativeMfPlayer player) { owner = player; }
+    public int EventNotify(int eventCode, UIntPtr param1, int param2)
+    {
+        NativeMfPlayer target = owner;
+        if (target != null) target.PostMediaEvent(eventCode, param1, param2);
+        return 0;
+    }
+    public void Detach() { owner = null; }
+}
+
+
 public static class NativeMfAudioEngine
 {
     [DllImport("mfplay.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
@@ -200,22 +377,42 @@ public static class NativeMfAudioEngine
 
 public class NativeMfPlayer
 {
-    [DllImport("mfplay.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
-    private static extern int MFPCreateMediaPlayer(
-        string url,
-        [MarshalAs(UnmanagedType.Bool)] bool startPlayback,
-        int options,
-        IntPtr callback,
-        IntPtr hwnd,
-        out IMFPMediaPlayer player
-    );
+    [DllImport("ole32.dll", PreserveSig = true)]
+    private static extern int CoInitializeEx(IntPtr reserved, int coInit);
+    [DllImport("ole32.dll")]
+    private static extern void CoUninitialize();
+    [DllImport("ole32.dll", PreserveSig = true)]
+    private static extern int CoCreateInstance(ref Guid classId, IntPtr outer, uint context, ref Guid iid,
+        [MarshalAs(UnmanagedType.Interface)] out IMFMediaEngineClassFactory factory);
+    [DllImport("mfplat.dll", ExactSpelling = true, PreserveSig = true)]
+    private static extern int MFStartup(int version, int flags);
+    [DllImport("mfplat.dll", ExactSpelling = true, PreserveSig = true)]
+    private static extern int MFShutdown();
+    [DllImport("mfplat.dll", ExactSpelling = true, PreserveSig = true)]
+    private static extern int MFCreateAttributes(out IMFAttributes attributes, int initialSize);
+	[DllImport("user32.dll")]
+	private static extern bool SetProcessDPIAware();
 
-    private IMFPMediaPlayer player;
+    private static readonly Guid ClassIdMediaEngineFactory = new Guid("B44392DA-499B-446B-A4CB-005FEAD0E6D5");
+    private static readonly Guid IidMediaEngineFactory = new Guid("4D645ACE-26AA-4688-9BE1-DF3516990B93");
+    private static readonly Guid IidMediaEngineEx = new Guid("83015EAD-B1E6-40D0-A98A-37145FFE1AD1");
+    private static readonly Guid KeyMediaEngineCallback = new Guid("C60381B8-83A4-41F8-A3D0-DE05076849A9");
+    private static readonly Guid KeyMediaEnginePlaybackHwnd = new Guid("D988879B-67C9-4D92-BAA7-6EADD446039D");
+    private static readonly Guid KeyMediaEngineAudioCategory = new Guid("C8D4C51D-350E-41F2-BA46-FAEBBB0857F6");
+    private const int MfVersion = 0x00020070;
+    private const int ClsctxInprocServer = 1;
+
+    private IMFMediaEngine engine;
+    private IMFMediaEngineClassFactory factory;
+    private IMFAttributes attributes;
+    private MediaEngineNotify notify;
     private Form window;
     private Panel video;
+    private Panel bottom;
     private TrackBar seek;
     private TrackBar volume;
     private Button playBtn;
+    private Button muteBtn;
     private Label currentTime;
     private Label totalTime;
     private Label status;
@@ -226,15 +423,17 @@ public class NativeMfPlayer
     private bool muted;
     private bool fullscreen;
     private bool isPlaying = true;
-    private bool hasPlayed;
-    private DateTime openedAt = DateTime.UtcNow;
-    private bool loadWarned;
+    private bool engineReady;
+    private bool initialPlayIssued;
+    private bool comInitialized;
+    private bool mfStarted;
+    private bool shutdown;
+    public static bool LastPlaybackStarted;
+    public static string LastControlError;
 
     private FormBorderStyle previousBorder;
     private FormWindowState previousState;
     private Rectangle previousBounds;
-
-    private static Guid TimeFormat = Guid.Empty;
 
     private const string PlayText = "\u25B6  PLAY";
     private const string PauseText = "\u2161  PAUSE";
@@ -260,100 +459,58 @@ public class NativeMfPlayer
         b.ForeColor = Color.White;
         b.Font = new Font("Segoe UI", 10, FontStyle.Bold);
         b.Cursor = Cursors.Hand;
-        b.TabStop = false;   // keep keyboard shortcuts working on the form
+        b.TabStop = false;
         return b;
+    }
+
+    private static long SecondsToTicks(double seconds)
+    {
+        if (Double.IsNaN(seconds) || Double.IsInfinity(seconds) || seconds <= 0)
+            return 0;
+        double ticks = seconds * TimeSpan.TicksPerSecond;
+        if (ticks >= Int64.MaxValue) return Int64.MaxValue;
+        return (long)ticks;
     }
 
     private long ReadTime(bool readDuration)
     {
-        if (player == null)
-            return 0;
-
-        IntPtr pv = Marshal.AllocCoTaskMem(24);
-
+        if (engine == null) return 0;
         try
         {
-            for (int i = 0; i < 24; i++)
-                Marshal.WriteByte(pv, i, 0);
-
-            int hr = readDuration
-                ? player.GetDuration(ref TimeFormat, pv)
-                : player.GetPosition(ref TimeFormat, pv);
-
-            if (hr < 0)
-                return 0;
-
-            // Position is VT_I8 (20), duration is VT_UI8 (21); value is at offset 8.
-            short vt = Marshal.ReadInt16(pv, 0);
-
-            if (vt != 20 && vt != 21)
-                return 0;
-
-            return Marshal.ReadInt64(pv, 8);
+            return SecondsToTicks(readDuration ? engine.GetDuration() : engine.GetCurrentTime());
         }
-        finally
-        {
-            Marshal.FreeCoTaskMem(pv);
-        }
+        catch { return 0; }
     }
 
     private void SetPosition(long ticks)
     {
-        if (player == null || durationTicks <= 0)
-            return;
-
-        ticks = Math.Max(0, Math.Min(ticks, durationTicks));
-
-        IntPtr pv = Marshal.AllocCoTaskMem(24);
-
-        try
-        {
-            for (int i = 0; i < 24; i++)
-                Marshal.WriteByte(pv, i, 0);
-
-            Marshal.WriteInt16(pv, 0, 20);
-            Marshal.WriteInt64(pv, 8, ticks);
-
-            Check(player.SetPosition(ref TimeFormat, pv), "SetPosition");
-        }
-        finally
-        {
-            Marshal.FreeCoTaskMem(pv);
-        }
+        if (engine == null) return;
+        if (durationTicks > 0) ticks = Math.Max(0, Math.Min(ticks, durationTicks));
+        else ticks = Math.Max(0, ticks);
+        Check(engine.SetCurrentTime(ticks / (double)TimeSpan.TicksPerSecond), "SetCurrentTime");
     }
 
     private string FormatTime(long ticks)
     {
-        if (ticks < 0)
-            ticks = 0;
-
+        if (ticks < 0) ticks = 0;
         TimeSpan t = TimeSpan.FromTicks(ticks);
-
-        if (t.TotalHours >= 1)
-            return t.ToString(@"h\:mm\:ss");
-
+        if (t.TotalHours >= 1) return t.ToString(@"h\:mm\:ss");
         return t.ToString(@"mm\:ss");
     }
 
     private void Skip(long seconds)
     {
-        if (player == null)
-            return;
-
-        if (durationTicks <= 0)
-            durationTicks = ReadTime(true);
-
+        if (engine == null) return;
+        if (durationTicks <= 0) durationTicks = ReadTime(true);
         if (durationTicks <= 0)
         {
             status.Text = "Seeking unavailable: duration not ready";
             return;
         }
-
         long current = ReadTime(false);
         long target = current + seconds * TimeSpan.TicksPerSecond;
         SetPosition(target);
         currentTime.Text = FormatTime(Math.Max(0, Math.Min(target, durationTicks)));
-        status.Text = seconds < 0 ? "Skipped back 10 seconds" : "Skipped forward 10 seconds";
     }
 
     private void RunControl(Action action)
@@ -364,47 +521,110 @@ public class NativeMfPlayer
         }
         catch (Exception ex)
         {
-            if (status != null)
-                status.Text = ex.Message;
+            if (LastControlError == null)
+                LastControlError = ex.ToString();
+            if (status != null) status.Text = ex.Message;
+        }
+    }
+
+    private void UpdateVideoFill()
+    {
+        if (engine == null || video == null ||
+            video.ClientSize.Width <= 0 || video.ClientSize.Height <= 0)
+            return;
+
+        uint nativeWidth, nativeHeight;
+        int sizeHr = engine.GetNativeVideoSize(out nativeWidth, out nativeHeight);
+        if (sizeHr < 0 || nativeWidth == 0 || nativeHeight == 0)
+            return;
+
+        // Fill the panel without distorting the picture; crop only the excess.
+        MFVideoNormalizedRect source = VideoFillMath.CalculateSourceRect(
+            nativeWidth, nativeHeight,
+            video.ClientSize.Width, video.ClientSize.Height);
+
+        RECT destination = new RECT
+        {
+            left = 0,
+            top = 0,
+            right = video.ClientSize.Width,
+            bottom = video.ClientSize.Height
+        };
+
+        IntPtr unknown = IntPtr.Zero;
+        IntPtr mediaEngineEx = IntPtr.Zero;
+
+        try
+        {
+            unknown = Marshal.GetIUnknownForObject(engine);
+            Guid iid = IidMediaEngineEx;
+            Check(Marshal.QueryInterface(unknown, ref iid, out mediaEngineEx),
+                "QueryInterface(IMFMediaEngineEx)");
+
+            IntPtr vtable = Marshal.ReadIntPtr(mediaEngineEx);
+            IntPtr method = Marshal.ReadIntPtr(vtable, 47 * IntPtr.Size);
+            UpdateVideoStreamDelegate update =
+                (UpdateVideoStreamDelegate)Marshal.GetDelegateForFunctionPointer(
+                    method, typeof(UpdateVideoStreamDelegate));
+
+            Check(update(mediaEngineEx, ref source, ref destination, IntPtr.Zero),
+                "IMFMediaEngineEx.UpdateVideoStream");
+        }
+        finally
+        {
+            if (mediaEngineEx != IntPtr.Zero) Marshal.Release(mediaEngineEx);
+            if (unknown != IntPtr.Zero) Marshal.Release(unknown);
         }
     }
 
     private void TogglePlayback()
     {
-        if (player == null)
-            return;
-
+        if (engine == null) return;
         if (isPlaying)
         {
-            Check(player.Pause(), "Pause");
+            if (engineReady) Check(engine.Pause(), "Pause");
             isPlaying = false;
             playBtn.Text = PlayText;
             status.Text = "Paused";
         }
         else
         {
-            Check(player.Play(), "Play");
             isPlaying = true;
-            hasPlayed = false;
             playBtn.Text = PauseText;
-            status.Text = "Playing";
+            if (engineReady)
+            {
+                Check(engine.Play(), "Play");
+                initialPlayIssued = true;
+                status.Text = "Playing";
+            }
+            else status.Text = "Preparing playback...";
         }
+    }
+
+    private void StopPlayback()
+    {
+        if (engine == null) return;
+        if (engineReady)
+        {
+            try { engine.Pause(); } catch { }
+            try { engine.SetCurrentTime(0.0); } catch { }
+        }
+        isPlaying = false;
+        playBtn.Text = PlayText;
+        status.Text = "Stopped";
+        currentTime.Text = "00:00";
+        seek.Value = 0;
     }
 
     private void SeekFromSlider()
     {
-        if (player == null)
-            return;
-
-        if (durationTicks <= 0)
-            durationTicks = ReadTime(true);
-
+        if (engine == null) return;
+        if (durationTicks <= 0) durationTicks = ReadTime(true);
         if (durationTicks <= 0)
         {
             status.Text = "Seeking unavailable: duration not ready";
             return;
         }
-
         long target = (long)(durationTicks * (seek.Value / 1000.0));
         SetPosition(target);
         currentTime.Text = FormatTime(target);
@@ -417,84 +637,210 @@ public class NativeMfPlayer
             previousBorder = window.FormBorderStyle;
             previousState = window.WindowState;
             previousBounds = window.Bounds;
-
+            if (bottom != null) bottom.Visible = false;
             window.FormBorderStyle = FormBorderStyle.None;
             window.WindowState = FormWindowState.Normal;
             window.Bounds = Screen.FromControl(window).Bounds;
-
             fullscreen = true;
         }
         else
         {
+            // Restore while the form is Normal. Applying the saved border while
+            // maximized can leave FormBorderStyle stuck at None on some systems.
+            window.WindowState = FormWindowState.Normal;
+            window.Bounds = previousBounds;
             window.FormBorderStyle = previousBorder;
             window.WindowState = previousState;
-
-            if (previousState == FormWindowState.Normal)
-                window.Bounds = previousBounds;
-
             fullscreen = false;
+            if (bottom != null) bottom.Visible = true;
         }
-
+        window.PerformLayout();
         video.Focus();
+    }
+
+    private void UpdateDuration()
+    {
+        if (durationTicks <= 0)
+        {
+            durationTicks = ReadTime(true);
+            if (durationTicks > 0 && totalTime != null)
+                totalTime.Text = FormatTime(durationTicks);
+        }
     }
 
     private void RefreshPosition()
     {
-        if (player == null)
-            return;
-
+        if (engine == null || shutdown) return;
         try
         {
+            UpdateDuration();
             long position = ReadTime(false);
-
-            if (durationTicks <= 0)
-            {
-                durationTicks = ReadTime(true);
-
-                if (durationTicks > 0)
-                    totalTime.Text = FormatTime(durationTicks);
-            }
-
             if (!seeking && durationTicks > 0)
             {
                 int value = (int)Math.Min(1000, Math.Max(0, position * 1000.0 / durationTicks));
-                seek.Value = value;
+                if (seek.Value != value) seek.Value = value;
             }
-
             currentTime.Text = FormatTime(position);
-
-            if (!hasPlayed && !loadWarned && durationTicks <= 0 && (DateTime.UtcNow - openedAt).TotalSeconds > 8)
+            if (engine.IsEnded() != 0)
             {
-                loadWarned = true;
-                status.Text = "Unable to play this file - a compatible codec may be required.";
+                isPlaying = false;
+                playBtn.Text = PlayText;
+                status.Text = "Finished";
             }
+        }
+        catch { }
+    }
 
-            // Detect end of playback (state STOPPED after having been PLAYING).
-            int st;
-            if (player.GetState(out st) >= 0)
+    public void PostMediaEvent(int eventCode, UIntPtr param1, int param2)
+    {
+        try
+        {
+            if (window == null || window.IsDisposed || !window.IsHandleCreated || shutdown) return;
+            int p1 = unchecked((int)param1.ToUInt64());
+            window.BeginInvoke(new Action<int, int, int>(HandleMediaEvent), eventCode, p1, param2);
+        }
+        catch { }
+    }
+
+    private void HandleMediaEvent(int eventCode, int param1, int param2)
+    {
+        if (shutdown || window == null || window.IsDisposed) return;
+        try
+        {
+            switch (eventCode)
             {
-                if (st == 2) hasPlayed = true;
-                else if (st == 1 && hasPlayed && isPlaying)
-                {
+                case 5: // ERROR
+                    status.Text = "Playback error (engine " + param1.ToString() +
+                        (param2 < 0 ? ", 0x" + param2.ToString("X8") : "") + ")";
+                    break;
+                case 7: // STALLED
+                case 12: // WAITING
+                case 1005: // BUFFERINGSTARTED
+                    if (isPlaying) status.Text = "Buffering...";
+                    break;
+                case 10: // LOADEDMETADATA
+                    UpdateDuration();
+                    UpdateVideoFill();
+                    break;
+                case 11: // LOADEDDATA
+                    UpdateDuration();
+                    UpdateVideoFill();
+                    break;
+                case 14: // CANPLAY
+                    engineReady = true;
+                    UpdateDuration();
+                    UpdateVideoFill();
+                    if (isPlaying && engine != null && !initialPlayIssued)
+                    {
+                        Check(engine.Play(), "Play");
+                        initialPlayIssued = true;
+                        status.Text = "Playing";
+                    }
+                    break;
+                case 13: // PLAYING
+                    LastPlaybackStarted = true;
+                    if (engine != null && engine.IsPaused() == 0)
+                    {
+                        isPlaying = true;
+                        playBtn.Text = PauseText;
+                        status.Text = "Playing";
+                    }
+                    break;
+                case 9: // PAUSE
+                    if (engine != null && engine.IsPaused() != 0)
+                    {
+                        isPlaying = false;
+                        playBtn.Text = PlayText;
+                        if (status.Text != "Stopped") status.Text = "Paused";
+                    }
+                    break;
+                case 1006: // BUFFERINGENDED
+                    if (isPlaying) status.Text = "Playing";
+                    break;
+                case 19: // ENDED
                     isPlaying = false;
-                    hasPlayed = false;
                     playBtn.Text = PlayText;
                     status.Text = "Finished";
-                }
+                    RefreshPosition();
+                    break;
             }
-
-            player.UpdateVideo();
         }
-        catch
+        catch (Exception ex)
         {
-            // A transient media state should not terminate the UI.
+            if (status != null) status.Text = ex.Message;
+        }
+    }
+
+    private void CreateMediaEngine(string path)
+    {
+        int hr = CoInitializeEx(IntPtr.Zero, 0);
+        if (hr >= 0) comInitialized = true;
+        else if (hr != unchecked((int)0x80010106)) Check(hr, "CoInitializeEx");
+
+        Check(MFStartup(MfVersion, 0), "MFStartup");
+        mfStarted = true;
+
+        Guid classId = ClassIdMediaEngineFactory;
+        Guid iid = IidMediaEngineFactory;
+        Check(CoCreateInstance(ref classId, IntPtr.Zero, ClsctxInprocServer, ref iid, out factory),
+            "CoCreateInstance(MFMediaEngineClassFactory)");
+        Check(MFCreateAttributes(out attributes, 5), "MFCreateAttributes");
+
+        notify = new MediaEngineNotify(this);
+        Guid callbackKey = KeyMediaEngineCallback;
+        Check(attributes.SetUnknown(ref callbackKey, notify), "SetUnknown(MF_MEDIA_ENGINE_CALLBACK)");
+        ulong hwnd = unchecked((ulong)video.Handle.ToInt64());
+        Guid playbackHwndKey = KeyMediaEnginePlaybackHwnd;
+        Check(attributes.SetUINT64(ref playbackHwndKey, hwnd), "SetUINT64(MF_MEDIA_ENGINE_PLAYBACK_HWND)");
+        Guid audioCategoryKey = KeyMediaEngineAudioCategory;
+        Check(attributes.SetUINT32(ref audioCategoryKey, 1), "SetUINT32(MF_MEDIA_ENGINE_AUDIO_CATEGORY)"); // AudioCategory_Media
+        Check(factory.CreateInstance(0, attributes, out engine), "IMFMediaEngineClassFactory.CreateInstance");
+        Check(engine.SetAutoPlay(0), "SetAutoPlay");
+        Check(engine.SetPreload(4), "SetPreload"); // MF_MEDIA_ENGINE_PRELOAD_AUTOMATIC
+        Check(engine.SetVolume(volume.Value / 100.0), "SetVolume");
+        if (muted) Check(engine.SetMuted(1), "SetMuted");
+
+        string source = new Uri(Path.GetFullPath(path)).AbsoluteUri;
+        Check(engine.SetSource(source), "SetSource");
+        Check(engine.Load(), "Load");
+    }
+
+    private void ReleaseMediaEngine()
+    {
+        shutdown = true;
+        if (notify != null) notify.Detach();
+        if (engine != null)
+        {
+            try { engine.Shutdown(); } catch { }
+            try { if (Marshal.IsComObject(engine)) Marshal.ReleaseComObject(engine); } catch { }
+            engine = null;
+        }
+        if (attributes != null)
+        {
+            try { if (Marshal.IsComObject(attributes)) Marshal.ReleaseComObject(attributes); } catch { }
+            attributes = null;
+        }
+        if (factory != null)
+        {
+            try { if (Marshal.IsComObject(factory)) Marshal.ReleaseComObject(factory); } catch { }
+            factory = null;
+        }
+        notify = null;
+        if (mfStarted)
+        {
+            try { MFShutdown(); } catch { }
+            mfStarted = false;
+        }
+        if (comInitialized)
+        {
+            try { CoUninitialize(); } catch { }
+            comInitialized = false;
         }
     }
 
     public void Run(string path)
     {
         Application.EnableVisualStyles();
-
         window = new Form();
         window.Text = Path.GetFileName(path);
         window.Width = 1100;
@@ -504,41 +850,39 @@ public class NativeMfPlayer
         window.BackColor = Color.Black;
         window.KeyPreview = true;
 
-        // Video surface.
         video = new Panel();
         video.Dock = DockStyle.Fill;
         video.BackColor = Color.Black;
         video.TabStop = true;
 
-        // MFPlay needs UpdateVideo on paint/resize to redraw the frame.
-        video.Resize += delegate { try { if (player != null) player.UpdateVideo(); } catch { } };
-        video.Paint += delegate { try { if (player != null) player.UpdateVideo(); } catch { } };
+        video.SizeChanged += delegate
+        {
+            RunControl(delegate { UpdateVideoFill(); });
+        };
 
-        // Bottom controls.
-        Panel bottom = new Panel();
+        bottom = new Panel();
         bottom.Dock = DockStyle.Bottom;
         bottom.Height = 120;
         bottom.BackColor = Color.FromArgb(28, 28, 28);
 
-        // Seek row.
         TableLayoutPanel seekRow = new TableLayoutPanel();
         seekRow.Dock = DockStyle.Top;
         seekRow.Height = 43;
         seekRow.ColumnCount = 3;
         seekRow.RowCount = 1;
         seekRow.Padding = new Padding(8, 0, 8, 0);
-
         seekRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 65));
         seekRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         seekRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 65));
 
         currentTime = new Label();
+        currentTime.Name = "currentTime";
         currentTime.Text = "00:00";
         currentTime.ForeColor = Color.White;
         currentTime.TextAlign = ContentAlignment.MiddleCenter;
         currentTime.Dock = DockStyle.Fill;
-
         totalTime = new Label();
+        totalTime.Name = "totalTime";
         totalTime.Text = "00:00";
         totalTime.ForeColor = Color.White;
         totalTime.TextAlign = ContentAlignment.MiddleCenter;
@@ -553,12 +897,10 @@ public class NativeMfPlayer
         seek.Height = 38;
         seek.TabStop = false;
         seek.BackColor = Color.FromArgb(28, 28, 28);
-
         seekRow.Controls.Add(currentTime, 0, 0);
         seekRow.Controls.Add(seek, 1, 0);
         seekRow.Controls.Add(totalTime, 2, 0);
 
-        // Main control row.
         FlowLayoutPanel controls = new FlowLayoutPanel();
         controls.Dock = DockStyle.Fill;
         controls.Padding = new Padding(10, 4, 10, 4);
@@ -569,9 +911,8 @@ public class NativeMfPlayer
         playBtn = MakeButton(PauseText, 115);
         Button stop = MakeButton(StopText, 95);
         Button forward = MakeButton("10s >>", 85);
-        Button mute = MakeButton("MUTE", 85);
+        muteBtn = MakeButton("MUTE", 85);
         Button full = MakeButton("FULLSCREEN", 125);
-
         playBtn.BackColor = Color.FromArgb(55, 85, 145);
         stop.BackColor = Color.FromArgb(145, 45, 45);
 
@@ -580,7 +921,6 @@ public class NativeMfPlayer
         volumeText.ForeColor = Color.White;
         volumeText.AutoSize = true;
         volumeText.Padding = new Padding(8, 14, 0, 0);
-
         volume = new TrackBar();
         volume.Minimum = 0;
         volume.Maximum = 100;
@@ -597,102 +937,62 @@ public class NativeMfPlayer
         status.ForeColor = Color.LightGray;
         status.AutoSize = true;
         status.Padding = new Padding(8, 14, 0, 0);
-
         controls.Controls.Add(back);
         controls.Controls.Add(playBtn);
         controls.Controls.Add(stop);
         controls.Controls.Add(forward);
         controls.Controls.Add(volumeText);
         controls.Controls.Add(volume);
-        controls.Controls.Add(mute);
+        controls.Controls.Add(muteBtn);
         controls.Controls.Add(full);
         controls.Controls.Add(status);
-
         bottom.Controls.Add(controls);
         bottom.Controls.Add(seekRow);
-
         window.Controls.Add(video);
         window.Controls.Add(bottom);
         bottom.BringToFront();
 
-        // Playback actions.
-        playBtn.Click += delegate
-        {
-            RunControl(delegate { TogglePlayback(); });
-            video.Focus();
-        };
-
-        stop.Click += delegate
-        {
-            RunControl(delegate
-            {
-                if (player != null)
-                {
-                    Check(player.Stop(), "Stop");
-                    isPlaying = false;
-                    hasPlayed = false;
-                    playBtn.Text = PlayText;
-                    status.Text = "Stopped";
-                    currentTime.Text = "00:00";
-                    seek.Value = 0;
-                }
-            });
-            video.Focus();
-        };
-
+        playBtn.Click += delegate { RunControl(delegate { TogglePlayback(); }); video.Focus(); };
+        stop.Click += delegate { RunControl(delegate { StopPlayback(); }); video.Focus(); };
         back.Click += delegate { RunControl(delegate { Skip(-10); }); video.Focus(); };
         forward.Click += delegate { RunControl(delegate { Skip(10); }); video.Focus(); };
-
-        mute.Click += delegate
+        muteBtn.Click += delegate
         {
             RunControl(delegate
             {
-                if (player == null)
-                    return;
-
+                if (engine == null) return;
                 muted = !muted;
-                Check(player.SetMute(muted ? 1 : 0), "SetMute");
-                mute.Text = muted ? "UNMUTE" : "MUTE";
+                Check(engine.SetMuted(muted ? 1 : 0), "SetMuted");
+                muteBtn.Text = muted ? "UNMUTE" : "MUTE";
             });
             video.Focus();
         };
-
         full.Click += delegate { RunControl(delegate { ToggleFullscreen(); }); };
-
         volume.ValueChanged += delegate
         {
             RunControl(delegate
             {
-                if (player != null)
+                if (engine != null)
                 {
-                    Check(player.SetVolume(volume.Value / 100.0f), "SetVolume");
-
+                    Check(engine.SetVolume(volume.Value / 100.0), "SetVolume");
                     if (muted && volume.Value > 0)
                     {
                         muted = false;
-                        player.SetMute(0);
-                        mute.Text = "MUTE";
+                        Check(engine.SetMuted(0), "SetMuted");
+                        muteBtn.Text = "MUTE";
                     }
                 }
             });
         };
         volume.MouseUp += delegate { video.Focus(); };
 
-        // Seek handling: preview while dragging, perform one seek on release.
         seek.MouseDown += delegate { seeking = true; };
-
         seek.Scroll += delegate
         {
-            if (durationTicks <= 0)
-                durationTicks = ReadTime(true);
-
+            if (durationTicks <= 0) UpdateDuration();
             if (durationTicks > 0)
-            {
-                long preview = (long)(durationTicks * (seek.Value / 1000.0));
-                currentTime.Text = FormatTime(preview);
-            }
+                currentTime.Text = FormatTime((long)(durationTicks * (seek.Value / 1000.0)));
         };
-
         seek.MouseUp += delegate
         {
             RunControl(delegate { SeekFromSlider(); });
@@ -700,66 +1000,52 @@ public class NativeMfPlayer
             video.Focus();
         };
 
-        // Keyboard shortcuts.
         window.KeyDown += delegate(object sender, KeyEventArgs e)
         {
             bool handled = true;
-
             if (e.KeyCode == Keys.Space) RunControl(delegate { TogglePlayback(); });
             else if (e.KeyCode == Keys.Left) RunControl(delegate { Skip(-10); });
             else if (e.KeyCode == Keys.Right) RunControl(delegate { Skip(10); });
             else if (e.KeyCode == Keys.F) RunControl(delegate { ToggleFullscreen(); });
-            else if (e.KeyCode == Keys.M) mute.PerformClick();
+            else if (e.KeyCode == Keys.M) 
+			{
+				RunControl(delegate
+				{
+					if (engine != null)
+					{
+						muted = !muted;
+						Check(engine.SetMuted(muted ? 1 : 0), "SetMuted");
+						muteBtn.Text = muted ? "UNMUTE" : "MUTE";
+					}
+				});
+			}
             else if (e.KeyCode == Keys.Escape && fullscreen) RunControl(delegate { ToggleFullscreen(); });
             else if (e.KeyCode == Keys.Up) volume.Value = Math.Min(100, volume.Value + 5);
             else if (e.KeyCode == Keys.Down) volume.Value = Math.Max(0, volume.Value - 5);
             else handled = false;
-
-            if (handled)
-            {
-                e.Handled = true;
-                e.SuppressKeyPress = true;
-            }
+            if (handled) { e.Handled = true; e.SuppressKeyPress = true; }
         };
 
-        // Playback initialization.
         window.Shown += delegate
         {
             try
             {
                 status.Text = "Opening media...";
-
-                int hr = MFPCreateMediaPlayer(path, true, 0, IntPtr.Zero, video.Handle, out player);
-                Check(hr, "MFPCreateMediaPlayer");
-
-                try { player.SetVolume(1.0f); } catch { }
-
+                CreateMediaEngine(path);
                 isPlaying = true;
-                playBtn.Text = PauseText;
-                status.Text = "Playing";
-
-                durationTicks = ReadTime(true);
-
-                if (durationTicks > 0)
-                    totalTime.Text = FormatTime(durationTicks);
-
+                status.Text = "Preparing playback...";
                 timer = new Timer();
                 timer.Interval = 500;
                 timer.Tick += delegate { RefreshPosition(); };
-
                 timer.Start();
                 video.Focus();
             }
             catch (Exception ex)
             {
                 status.Text = "Playback error";
-
-                MessageBox.Show(
-                    ex.Message,
-                    "Media Foundation Error",
-                    MessageBoxButtons.OK,
-                    MessageBoxIcon.Error
-                );
+                MessageBox.Show(ex.Message, "Media Foundation Media Engine Error",
+                    MessageBoxButtons.OK, MessageBoxIcon.Error);
+                ReleaseMediaEngine();
             }
         };
 
@@ -771,14 +1057,7 @@ public class NativeMfPlayer
                 timer.Dispose();
                 timer = null;
             }
-
-            if (player != null)
-            {
-                try { player.Stop(); } catch { }
-                try { player.Shutdown(); } catch { }
-                try { Marshal.ReleaseComObject(player); } catch { }
-                player = null;
-            }
+            ReleaseMediaEngine();
         };
 
         Application.Run(window);
@@ -786,6 +1065,8 @@ public class NativeMfPlayer
 
     public static void Start(string path)
     {
+        LastPlaybackStarted = false;
+        LastControlError = null;
         new NativeMfPlayer().Run(path);
     }
 }
