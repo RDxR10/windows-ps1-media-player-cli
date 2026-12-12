@@ -492,7 +492,7 @@ Test-Case 'Opus: unsupported mapping families are rejected explicitly instead of
     Assert-True ($csSource -match 'unsupported Opus channel mapping family') 'unknown-family error is missing'
 }
 Test-Case 'Opus: the stereo fallback downmix assumes WAVE order when no channel mask is given' {
-    Assert-True ($csSource -match 'if\s*\(mask\s*==\s*0\)\s*mask\s*=\s*WaveMask\(ch\)') 'the mask == 0 fallback to WAVE order is missing from the configurable DownmixToStereo'
+    Assert-True ($csSource -match 'else\s+if\s*\(mask\s*==\s*0\)\s*\{\s*mask\s*=\s*WaveMask\(ch\)') 'the mask == 0 fallback to WAVE order is missing from the configurable DownmixToStereo'
 }
 Test-Case 'Opus: only the streams that feed the stereo downmix are decoded for Ambisonics' {
     Assert-True ($csSource -match 'need\[') 'per-stream "needed" selection is missing'
@@ -538,6 +538,85 @@ foreach ($gainCase in $opusGainParams) {
         Assert-True ([Math]::Abs($cs - $gc.Default) -lt 1e-6) "$($gc.Field) starts at $cs but -$($gc.Param) defaults to $($gc.Default)"
     }
 }
+# OggPCM: container routing, channel-map interpretation and WAVE output layout.
+Test-Case 'Vorbis: multichannel mapping type 0 is reordered into WAVE speaker order' {
+    Assert-True ($csSource -match 'Decode\(string inPath, out byte\[\] pcm, out int outputChannels, out int outputRate, out int outputMask\)') 'Vorbis Decode does not return a speaker mask'
+    Assert-True ($csSource -match 'TryGetWaveOrder\(int ch, out int\[\] outputToInput, out int mask\)') 'Vorbis 1-8 channel mapping helper is missing'
+    Assert-True ($csSource -match 'channels < 1 \|\| channels > 8') 'Vorbis channel-count validation does not allow 1-8 channels'
+    Assert-True ($csSource -match 'int c = outputToInput\[outCh\]') 'Vorbis PCM interleaving does not reorder decoded channels'
+    Assert-True ($csSource -match 'OpenPcm\(data, ch, hz, 16, mask\)') 'Vorbis speaker mask is not passed to DirectPCM'
+    foreach ($mask in '0x0007', '0x0033', '0x0037', '0x003F', '0x070F', '0x063F') {
+        Assert-True ($csSource.Contains($mask)) "Vorbis WAVE speaker mask $mask is missing"
+    }
+}
+
+Test-Case 'OggPCM: .ogg and .oga are audio extensions' {
+    foreach ($e in '.ogg', '.oga') {
+        Assert-True ($AudioExt -contains $e) "$e is missing from `$AudioExt"
+        Assert-Equal 'audio' (Get-MediaKind "sample$e") "$e must be classified as audio"
+    }
+}
+Test-Case 'OggPCM: .ogg and .oga are probed before generic Ogg handling' {
+    $playCurrentAst = Get-FunctionAst 'Play-Current'
+    Assert-True ($null -ne $playCurrentAst) 'Play-Current function not found'
+    $playCurrentText = $playCurrentAst.Extent.Text
+    Assert-True ($playCurrentText -match '(?is)\(\s*\$ext\s*-eq\s*''\.ogg''\s*-or\s*\$ext\s*-eq\s*''\.oga''\s*\).*?IsOggPcm\s*\(\s*\$file\s*\).*?OpenOggPcm\s*\(\s*\$file\s*\)') 'OggPCM detection/OpenOggPcm routing is missing'
+}
+Test-Case 'OggPCM: decoder builds speaker output from mapping and conversion headers' {
+    Assert-True ($csSource -match 'Decode\(string path, out byte\[\] pcm, out int channels, out int rate, out int channelMask\)') 'Decode does not return channelMask'
+    Assert-True ($csSource -match 'TryBuildOutputMatrix\(extra, ch, out channelMatrix, out outputChannels, out channelMask, out mappingError\)') 'decoder does not resolve mapping alternatives into an output matrix'
+    Assert-True ($csSource -match 'mixed\s*\+=\s*inputFrame\[inputChannel\]\s*\*\s*channelMatrix\[outputChannel, inputChannel\]') 'decoded frames are not routed/mixed through the selected channel matrix'
+    Assert-True ($csSource -match 'OpenPcm\(data, ch, hz, 16, channelMask\)') 'speaker mask is not passed to DirectPCM'
+}
+Test-Case 'OggPCM: logical channel types map to the expected WAVE speaker bits' {
+    $expected = @{
+        '0x00000000' = '0x0001' # front left
+        '0x00000001' = '0x0002' # front right
+        '0x00000100' = '0x0004' # center
+        '0x00000200' = '0x0008' # LFE
+        '0x00000300' = '0x0010' # back left
+        '0x00000301' = '0x0020' # back right
+        '0x00000500' = '0x0100' # back center
+        '0x00000600' = '0x0200' # side left
+        '0x00000601' = '0x0400' # side right
+        '0x0000030A' = '0x0010' # back stereo left
+        '0x0000030B' = '0x0020' # back stereo right
+    }
+    foreach ($entry in $expected.GetEnumerator()) {
+        $pattern = 'case\s+' + [regex]::Escape($entry.Key) + ':\s*bit\s*=\s*' + [regex]::Escape($entry.Value)
+        Assert-True ($csSource -match $pattern) "logical channel $($entry.Key) does not map to WAVE bit $($entry.Value)"
+    }
+}
+Test-Case 'OggPCM: default 5.1, 6.1 and 7.1 layouts use correct speaker masks' {
+    $speakerHelper = [regex]::Match($csSource, '(?s)private static bool TryBuildDefaultSpeakerOrder\(.*?\n    }').Value
+    Assert-True ($speakerHelper) 'TryBuildDefaultSpeakerOrder helper is missing'
+    foreach ($token in 'case 6:', 'case 7:', 'case 8:', '0x0000030A', '0x0000030B', '0x00000600', '0x00000601', '0x00000500') {
+        Assert-True ($speakerHelper.Contains($token)) "default channel layout is missing $token"
+    }
+    $orderHelper = [regex]::Match($csSource, '(?s)private static bool BuildSpeakerOrder\(.*?\n    }').Value
+    foreach ($mask in '0x0010', '0x0020', '0x0100', '0x0200', '0x0400') {
+        Assert-True ($orderHelper.Contains($mask)) "WAVE speaker ordering is missing mask bit $mask"
+    }
+}
+Test-Case 'OggPCM: default Ambisonics layouts render to stereo and undefined layouts are not played blindly' {
+    Assert-True ($csSource -match 'inputChannels == 3 \|\| inputChannels == 4') 'default 3/4-channel Ambisonics layouts are not recognized'
+    Assert-True ($csSource -match 'matrix\[0, 0\] = 1\.0; matrix\[1, 0\] = 1\.0') 'Ambisonics W component is not routed to both stereo channels'
+    Assert-True ($csSource -match 'matrix\[0, 2\] = q;\s*matrix\[1, 2\] = -q') 'Ambisonics Y component is not decoded with opposite stereo polarity'
+    Assert-True ($csSource -match 'no supported default speaker layout for') 'undefined default channel counts are not rejected'
+}
+
+Test-Case 'OggPCM: conversion headers apply signed 16.16 many-to-many mixing coefficients' {
+    Assert-True ($csSource -match 'id == 0 \? 8 : \(id == 1 \? 12 : 0\)') 'mapping/conversion entry sizes are not distinguished'
+    Assert-True ($csSource -match 'unchecked\(\(int\)BinaryRead\.BE32\(h, o \+ 8\)\) / 65536\.0') 'signed 16.16 conversion coefficients are not decoded'
+    Assert-True ($csSource -match 'row\[\(int\)physical\] \+= coefficient') 'many-to-one channel contributions are not accumulated'
+    Assert-True ($csSource -match 'TryBuildOutputMatrix\(') 'conversion-header selection is missing'
+    Assert-True ($csSource -match 'none of its mapping alternatives can be rendered') 'unsupported mapping alternatives are not rejected explicitly'
+}
+Test-Case 'OggPCM: WAVE channel mask is passed into the DirectPCM engine' {
+    Assert-True ($csSource -match 'Decode\(path, out data, out ch, out hz, out channelMask\)') 'OpenOggPcm does not receive the decoder channel mask'
+    Assert-True ($csSource -match 'OpenPcm\(data, ch, hz, 16, channelMask\)') 'OpenOggPcm does not pass the mask to OpenPcm'
+}
+
 Test-Case 'Opus gain: the parameters are applied after the C# is compiled and before any playback' {
     $compile = $scriptText.IndexOf('Add-Type -TypeDefinition $mfSource')
     $first = $scriptText.IndexOf('[OpusMftDecoder]::DownmixCenterGain')
@@ -3642,6 +3721,280 @@ try {
             Need ([DirectPcmAudioEngine]::GetDurationMilliseconds() -gt 0) 'Ogg Opus decoder returned no playable duration'
         }
         finally { [DirectPcmAudioEngine]::Close() }
+    }
+
+
+    # ---- OggPCM fixtures: generated here so the test suite stays self-contained ----
+    # These are Ogg container pages carrying OggPCM Draft 2 packets, not Vorbis/Opus.
+    function Add-OggPcmBe {
+        param([System.Collections.Generic.List[byte]]$Buffer, [uint64]$Value, [int]$Count)
+        for ($i = $Count - 1; $i -ge 0; $i--) {
+            [void]$Buffer.Add([byte](($Value -shr ($i * 8)) -band 0xFF))
+        }
+    }
+    function Add-OggPcmLe {
+        param([System.Collections.Generic.List[byte]]$Buffer, [uint64]$Value, [int]$Count)
+        for ($i = 0; $i -lt $Count; $i++) {
+            [void]$Buffer.Add([byte](($Value -shr ($i * 8)) -band 0xFF))
+        }
+    }
+    function Get-OggPcmCrc {
+        param([byte[]]$Bytes)
+        [long]$crc = 0
+        foreach ($b in $Bytes) {
+            $crc = ($crc -bxor ([long]$b -shl 24)) -band 0xFFFFFFFFL
+            for ($bit = 0; $bit -lt 8; $bit++) {
+                if (($crc -band 0x80000000L) -ne 0) {
+                    $crc = (($crc -shl 1) -bxor 0x04C11DB7L) -band 0xFFFFFFFFL
+                } else {
+                    $crc = ($crc -shl 1) -band 0xFFFFFFFFL
+                }
+            }
+        }
+        return [uint32]$crc
+    }
+    function New-OggPcmPage {
+        param(
+            [byte[]]$Packet, [uint32]$Serial, [uint32]$Sequence,
+            [long]$Granule, [byte]$Flags
+        )
+        $laces = New-Object 'System.Collections.Generic.List[byte]'
+        $remaining = $Packet.Length
+        while ($remaining -ge 255) { [void]$laces.Add([byte]255); $remaining -= 255 }
+        [void]$laces.Add([byte]$remaining)
+        if ($Packet.Length -gt 0 -and ($Packet.Length % 255) -eq 0) { [void]$laces.Add([byte]0) }
+        if ($laces.Count -gt 255) { throw 'OggPCM fixture packet requires more than 255 lacing values' }
+
+        $page = New-Object 'System.Collections.Generic.List[byte]'
+        foreach ($b in [Text.Encoding]::ASCII.GetBytes('OggS')) { [void]$page.Add($b) }
+        [void]$page.Add([byte]0)
+        [void]$page.Add($Flags)
+        Add-OggPcmBe -Buffer $page -Value 0 -Count 0
+        $granuleBytes = [BitConverter]::GetBytes([long]$Granule)
+        if (-not [BitConverter]::IsLittleEndian) { [Array]::Reverse($granuleBytes) }
+        foreach ($b in $granuleBytes) { [void]$page.Add($b) }
+        $serialBytes = [BitConverter]::GetBytes([uint32]$Serial)
+        $sequenceBytes = [BitConverter]::GetBytes([uint32]$Sequence)
+        if (-not [BitConverter]::IsLittleEndian) { [Array]::Reverse($serialBytes); [Array]::Reverse($sequenceBytes) }
+        foreach ($b in $serialBytes) { [void]$page.Add($b) }
+        foreach ($b in $sequenceBytes) { [void]$page.Add($b) }
+        for ($i = 0; $i -lt 4; $i++) { [void]$page.Add([byte]0) } # CRC placeholder
+        [void]$page.Add([byte]$laces.Count)
+        foreach ($b in $laces) { [void]$page.Add($b) }
+        foreach ($b in $Packet) { [void]$page.Add($b) }
+
+        $crc = Get-OggPcmCrc -Bytes $page.ToArray()
+        $crcBytes = [BitConverter]::GetBytes([uint32]$crc)
+        # Ogg stores the checksum little-endian.
+        if (-not [BitConverter]::IsLittleEndian) { [Array]::Reverse($crcBytes) }
+        for ($i = 0; $i -lt 4; $i++) { $page[22 + $i] = $crcBytes[$i] }
+        return ,$page.ToArray()
+    }
+    function New-OggPcmFixture {
+        param(
+            [Parameter(Mandatory)][string]$Path,
+            [Parameter(Mandatory)][uint32]$FormatId,
+            [Parameter(Mandatory)][int]$Channels,
+            [Parameter(Mandatory)][int]$Bits,
+            [ValidateSet('S8','U8','S16LE','S16BE','S24LE','S24BE','S32LE','S32BE','F32LE','F32BE','F64LE','F64BE')]
+            [string]$Encoding,
+            [int]$Rate = 48000,
+            [switch]$Explicit51Map,
+            [switch]$Shuffled51Map,
+            [switch]$PartialFrame
+        )
+        $header = New-Object 'System.Collections.Generic.List[byte]'
+        foreach ($b in [Text.Encoding]::ASCII.GetBytes('PCM     ')) { [void]$header.Add($b) }
+        Add-OggPcmBe -Buffer $header -Value 0 -Count 2 # major
+        Add-OggPcmBe -Buffer $header -Value 0 -Count 2 # minor
+        Add-OggPcmBe -Buffer $header -Value $FormatId -Count 4
+        Add-OggPcmBe -Buffer $header -Value $Rate -Count 4
+        [void]$header.Add([byte]$Bits)
+        [void]$header.Add([byte]$Channels)
+        Add-OggPcmBe -Buffer $header -Value 1024 -Count 2
+        Add-OggPcmBe -Buffer $header -Value ([int]([bool]($Explicit51Map -or $Shuffled51Map))) -Count 4
+
+        $vendor = [Text.Encoding]::UTF8.GetBytes('ChatGPT test fixture')
+        $commentText = [Text.Encoding]::UTF8.GetBytes("TITLE=OggPCM $Encoding $Channels channel test")
+        $comment = New-Object 'System.Collections.Generic.List[byte]'
+        Add-OggPcmLe -Buffer $comment -Value $vendor.Length -Count 4
+        foreach ($b in $vendor) { [void]$comment.Add($b) }
+        Add-OggPcmLe -Buffer $comment -Value 1 -Count 4
+        Add-OggPcmLe -Buffer $comment -Value $commentText.Length -Count 4
+        foreach ($b in $commentText) { [void]$comment.Add($b) }
+
+        $packets = New-Object 'System.Collections.Generic.List[byte[]]'
+        [void]$packets.Add($header.ToArray())
+        [void]$packets.Add($comment.ToArray())
+        if ($Explicit51Map -or $Shuffled51Map) {
+            $map = New-Object 'System.Collections.Generic.List[byte]'
+            Add-OggPcmBe -Buffer $map -Value 0 -Count 4 # Channel Mapping Header ID
+            Add-OggPcmBe -Buffer $map -Value 0 -Count 2
+            Add-OggPcmBe -Buffer $map -Value 0 -Count 2
+            if ($Shuffled51Map) {
+                # Physical stream order is intentionally different from WAVE 5.1 order.
+                $types = [uint32[]](1,0x300,0,0x301,0x100,0x200)
+            }
+            else {
+                $types = [uint32[]](0,1,0x100,0x200,0x300,0x301)
+            }
+            for ($ch = 0; $ch -lt 6; $ch++) {
+                Add-OggPcmBe -Buffer $map -Value $ch -Count 4
+                Add-OggPcmBe -Buffer $map -Value $types[$ch] -Count 4
+            }
+            [void]$packets.Add($map.ToArray())
+        }
+
+        $bytesPerSample = [int][Math]::Ceiling($Bits / 8.0)
+        $frames = 1024
+        $audio = New-Object 'System.Collections.Generic.List[byte]'
+        for ($frame = 0; $frame -lt $frames; $frame++) {
+            for ($ch = 0; $ch -lt $Channels; $ch++) {
+                $sampleBytes = $null
+                switch ($Encoding) {
+                    'S8' { $sampleBytes = [byte[]]@([byte]((($frame + $ch) % 100 - 50) -band 255)) }
+                    'U8' { $sampleBytes = [byte[]]@([byte](128 + (($frame + $ch) % 100 - 50))) }
+                    'S16LE' { $sampleBytes = [BitConverter]::GetBytes([int16](1000 + $ch * 100)) }
+                    'S16BE' { $sampleBytes = [BitConverter]::GetBytes([int16](1000 + $ch * 100)); [Array]::Reverse($sampleBytes) }
+                    'S24LE' { $v = [int](100000 + $ch * 1000); $sampleBytes = [byte[]]@(($v -band 255),(($v -shr 8)-band 255),(($v -shr 16)-band 255)) }
+                    'S24BE' { $v = [int](100000 + $ch * 1000); $sampleBytes = [byte[]]@((($v -shr 16)-band 255),(($v -shr 8)-band 255),($v -band 255)) }
+                    'S32LE' { $sampleBytes = [BitConverter]::GetBytes([int32](1000000 + $ch * 1000)) }
+                    'S32BE' { $sampleBytes = [BitConverter]::GetBytes([int32](1000000 + $ch * 1000)); [Array]::Reverse($sampleBytes) }
+                    'F32LE' { $sampleBytes = [BitConverter]::GetBytes([single]0.25) }
+                    'F32BE' { $sampleBytes = [BitConverter]::GetBytes([single]0.25); [Array]::Reverse($sampleBytes) }
+                    'F64LE' { $sampleBytes = [BitConverter]::GetBytes([double]0.25) }
+                    'F64BE' { $sampleBytes = [BitConverter]::GetBytes([double]0.25); [Array]::Reverse($sampleBytes) }
+                }
+                foreach ($b in $sampleBytes) { [void]$audio.Add([byte]$b) }
+            }
+        }
+        if ($PartialFrame) { [void]$audio.Add([byte]0x7F) }
+        [void]$packets.Add($audio.ToArray())
+
+        $stream = New-Object 'System.Collections.Generic.List[byte]'
+        $serial = [uint32](0x50434D00 + $Channels + $FormatId)
+        for ($i = 0; $i -lt $packets.Count; $i++) {
+            $flags = [byte]0
+            if ($i -eq 0) { $flags = [byte]2 }
+            if ($i -eq ($packets.Count - 1)) { $flags = [byte]($flags -bor 4) }
+            $granule = [long]0
+            if ($i -eq ($packets.Count - 1)) { $granule = [long]$frames }
+            $page = New-OggPcmPage -Packet $packets[$i] -Serial $serial -Sequence ([uint32]$i) -Granule $granule -Flags $flags
+            foreach ($b in $page) { [void]$stream.Add($b) }
+        }
+        [IO.File]::WriteAllBytes($Path, $stream.ToArray())
+        return $Path
+    }
+
+    $oggPcmFixtureDir = Join-Path $tmp 'oggpcm_fixtures'
+    [void][IO.Directory]::CreateDirectory($oggPcmFixtureDir)
+    $oggPcmCases = @(
+        @{ Name='mono_s8'; Ext='.oga'; Format=[uint32]0x00; Channels=1; Bits=8; Encoding='S8'; Rate=22050 },
+        @{ Name='mono_u8'; Ext='.ogg'; Format=[uint32]0x01; Channels=1; Bits=8; Encoding='U8'; Rate=22050 },
+        @{ Name='stereo_s16le'; Ext='.oga'; Format=[uint32]0x02; Channels=2; Bits=16; Encoding='S16LE'; Rate=44100 },
+        @{ Name='stereo_s16be'; Ext='.ogg'; Format=[uint32]0x03; Channels=2; Bits=16; Encoding='S16BE'; Rate=48000 },
+        @{ Name='surround_5_1_s24le'; Ext='.oga'; Format=[uint32]0x04; Channels=6; Bits=24; Encoding='S24LE'; Rate=48000; Map=$true },
+        @{ Name='surround_5_1_default_s24le'; Ext='.ogg'; Format=[uint32]0x04; Channels=6; Bits=24; Encoding='S24LE'; Rate=48000 },
+        @{ Name='surround_6_1_s24le'; Ext='.oga'; Format=[uint32]0x04; Channels=7; Bits=24; Encoding='S24LE'; Rate=48000 },
+        @{ Name='surround_7_1_s32be'; Ext='.ogg'; Format=[uint32]0x07; Channels=8; Bits=32; Encoding='S32BE'; Rate=48000 },
+        @{ Name='stereo_float32be'; Ext='.oga'; Format=[uint32]0x21; Channels=2; Bits=32; Encoding='F32BE'; Rate=48000 },
+        @{ Name='stereo_float64be'; Ext='.ogg'; Format=[uint32]0x23; Channels=2; Bits=64; Encoding='F64BE'; Rate=48000 }
+    )
+    $oggPcmFixtures = @()
+    foreach ($case in $oggPcmCases) {
+        $fixturePath = Join-Path $oggPcmFixtureDir ($case.Name + $case.Ext)
+        New-OggPcmFixture -Path $fixturePath -FormatId $case.Format -Channels $case.Channels -Bits $case.Bits -Encoding $case.Encoding -Rate $case.Rate -Explicit51Map:([bool]$case.Map) | Out-Null
+        $oggPcmFixtures += [pscustomobject]@{ Case=$case; Path=$fixturePath }
+    }
+
+    T 'OggPCM: .oga and .ogg fixtures are identified as OggPCM, not Vorbis/Opus' {
+        foreach ($fixture in $oggPcmFixtures) {
+            Need ([DirectPcmAudioEngine]::IsOggPcm($fixture.Path)) "$($fixture.Path) was not recognised as OggPCM"
+            Need (-not [DirectPcmAudioEngine]::IsOggOpus($fixture.Path)) "$($fixture.Path) was incorrectly recognised as Ogg Opus"
+        }
+    }
+    T 'OggPCM: mono, stereo, 5.1 and 7.1 integer PCM fixtures open' {
+        foreach ($fixture in $oggPcmFixtures | Where-Object { $_.Case.Encoding -in @('S8','U8','S16LE','S16BE','S24LE','S32BE') }) {
+            [DirectPcmAudioEngine]::OpenOggPcm($fixture.Path)
+            Need ([DirectPcmAudioEngine]::GetDurationMilliseconds() -gt 0) "$($fixture.Case.Name) returned no duration"
+            [DirectPcmAudioEngine]::Close()
+        }
+    }
+    T 'OggPCM: big-endian floating-point PCM fixtures open' {
+        foreach ($fixture in $oggPcmFixtures | Where-Object { $_.Case.Encoding -in @('F32BE','F64BE') }) {
+            [DirectPcmAudioEngine]::OpenOggPcm($fixture.Path)
+            Need ([DirectPcmAudioEngine]::GetDurationMilliseconds() -gt 0) "$($fixture.Case.Name) returned no duration"
+            [DirectPcmAudioEngine]::Close()
+        }
+    }
+    T 'OggPCM: 5.1 explicit channel mapping header is retained and accepted' {
+        $mapped = $oggPcmFixtures | Where-Object { $_.Case.Name -eq 'surround_5_1_s24le' } | Select-Object -First 1
+        Need ([DirectPcmAudioEngine]::IsOggPcm($mapped.Path)) 'mapped 5.1 OggPCM fixture was not identified'
+        [DirectPcmAudioEngine]::OpenOggPcm($mapped.Path)
+        Need ([DirectPcmAudioEngine]::GetDurationMilliseconds() -gt 0) 'mapped 5.1 fixture returned no duration'
+        [DirectPcmAudioEngine]::Close()
+    }
+    T 'OggPCM: shuffled explicit 5.1 map reorders samples into WAVE speaker order' {
+        $shuffled = Join-Path $oggPcmFixtureDir 'surround_5_1_shuffled.oga'
+        New-OggPcmFixture -Path $shuffled -FormatId ([uint32]0x04) -Channels 6 -Bits 24 -Encoding 'S24LE' -Rate 48000 -Shuffled51Map | Out-Null
+        $decoderType = [AppDomain]::CurrentDomain.GetAssemblies() |
+            ForEach-Object { $_.GetType('OggPcmDecoder', $false) } |
+            Where-Object { $_ -ne $null } | Select-Object -First 1
+        Need ($null -ne $decoderType) 'OggPcmDecoder type was not loaded'
+        $decodeMethod = $decoderType.GetMethod('Decode', [Reflection.BindingFlags]'Public,NonPublic,Static')
+        Need ($null -ne $decodeMethod) 'OggPcmDecoder.Decode method was not found'
+        $args = [object[]]@([string]$shuffled, $null, 0, 0, 0)
+        $decodeError = [string]$decodeMethod.Invoke($null, $args)
+        Need ([string]::IsNullOrEmpty($decodeError)) "shuffled 5.1 decode failed: $decodeError"
+        Need ([int]$args[2] -eq 6) "expected 6 channels, got $($args[2])"
+        Need ([int]$args[3] -eq 48000) "expected 48000 Hz, got $($args[3])"
+        Need ([int]$args[4] -eq 0x003F) ('expected WAVE 5.1 mask 0x003F, got 0x{0:X}' -f [int]$args[4])
+        $pcm = [byte[]]$args[1]
+        $expectedInputOrder = @(2,0,4,5,1,3)
+        for ($outChannel = 0; $outChannel -lt 6; $outChannel++) {
+            $expectedSample = [int16]((100000 + $expectedInputOrder[$outChannel] * 1000) -shr 8)
+            $actualSample = [BitConverter]::ToInt16($pcm, $outChannel * 2)
+            Need ($actualSample -eq $expectedSample) "output channel $outChannel expected sample $expectedSample from input channel $($expectedInputOrder[$outChannel]), got $actualSample"
+        }
+    }
+    T 'OggPCM: default mono, stereo, 5.1, 6.1 and 7.1 layouts report the expected WAVE masks' {
+        $decoderType = [AppDomain]::CurrentDomain.GetAssemblies() |
+            ForEach-Object { $_.GetType('OggPcmDecoder', $false) } |
+            Where-Object { $_ -ne $null } | Select-Object -First 1
+        Need ($null -ne $decoderType) 'OggPcmDecoder type was not loaded'
+        $decodeMethod = $decoderType.GetMethod('Decode', [Reflection.BindingFlags]'Public,NonPublic,Static')
+        $maskCases = @(
+            @{ Name='mono_s8'; Mask=0x0004 },
+            @{ Name='stereo_s16le'; Mask=0x0003 },
+            @{ Name='surround_5_1_default_s24le'; Mask=0x003F },
+            @{ Name='surround_6_1_s24le'; Mask=0x013F },
+            @{ Name='surround_7_1_s32be'; Mask=0x063F }
+        )
+        foreach ($maskCase in $maskCases) {
+            $fixture = $oggPcmFixtures | Where-Object { $_.Case.Name -eq $maskCase.Name } | Select-Object -First 1
+            Need ($null -ne $fixture) "missing mask fixture $($maskCase.Name)"
+            $args = [object[]]@([string]$fixture.Path, $null, 0, 0, 0)
+            $decodeError = [string]$decodeMethod.Invoke($null, $args)
+            Need ([string]::IsNullOrEmpty($decodeError)) "$($maskCase.Name) decode failed: $decodeError"
+            Need ([int]$args[4] -eq $maskCase.Mask) ("{0}: expected WAVE mask 0x{1:X}, got 0x{2:X}" -f $maskCase.Name, $maskCase.Mask, [int]$args[4])
+        }
+    }
+    T 'OggPCM: truncated header and partial PCM frame are rejected' {
+        $valid = $oggPcmFixtures | Where-Object { $_.Case.Name -eq 'stereo_s16le' } | Select-Object -First 1
+        $raw = [IO.File]::ReadAllBytes($valid.Path)
+        $truncated = Join-Path $oggPcmFixtureDir 'truncated_header.ogg'
+        [IO.File]::WriteAllBytes($truncated, [byte[]]$raw[0..35])
+        $truncatedRejected = $false
+        try { [DirectPcmAudioEngine]::OpenOggPcm($truncated) } catch { $truncatedRejected = $true }
+        finally { [DirectPcmAudioEngine]::Close() }
+        Need $truncatedRejected 'truncated OggPCM header was accepted'
+        $partial = Join-Path $oggPcmFixtureDir 'partial_frame.ogg'
+        $bad = New-OggPcmFixture -Path $partial -FormatId ([uint32]0x02) -Channels 2 -Bits 16 -Encoding 'S16LE' -Rate 44100 -PartialFrame
+        Need ([DirectPcmAudioEngine]::IsOggPcm($bad)) 'partial-frame fixture was not recognised as an OggPCM stream'
+        $thrown = $false
+        try { [DirectPcmAudioEngine]::OpenOggPcm($bad) } catch { $thrown = $true }
+        finally { [DirectPcmAudioEngine]::Close() }
+        Need $thrown 'decoder accepted a data packet ending with an incomplete PCM frame'
     }
 
     $oggFlacFixture = Get-MediaFixture -Name 'audio_ogg_flac.ogg' -Base64 $audioFixtureBase64['ogg_flac']
