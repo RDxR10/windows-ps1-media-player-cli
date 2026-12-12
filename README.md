@@ -108,3 +108,5 @@ ChatGPT & Claude
 * 06-12-2026 [FEAT]: Playback support has been added for Opus files, including mono, stereo, and multichannel surround audio (up to 7.1), with automatic stereo fallback when the audio device does not support multichannel output. Ambisonics mapping families 2 and 3 are also supported, with stereo downmixing. Additionally, OGG FLAC files can now be played.
 
 * 12-12-2026 [FEAT]: Playback support has been added for OGA and OggPCM files, along with multichannel playback for OGG Vorbis and OggPCM, including surround sound and Ambisonics support.
+
+* 13-12-2026 [FEAT]: Video playback now uses the Media Foundation Media Engine in place of MFPlay, and the bottom control panel is hidden in fullscreen mode.
