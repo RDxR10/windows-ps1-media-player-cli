@@ -106,3 +106,5 @@ ChatGPT & Claude
 * 29-11-2026 [FEAT]: Playback support has been added for ALAC audio in M4A, M4B, and audio-only MOV/MP4 files, and for ALAC, PCM, IMA4, and AAC audio in CAF files. AAC in CAF is remuxed to ADTS without re-encoding.
 
 * 06-12-2026 [FEAT]: Playback support has been added for Opus files, including mono, stereo, and multichannel surround audio (up to 7.1), with automatic stereo fallback when the audio device does not support multichannel output. Ambisonics mapping families 2 and 3 are also supported, with stereo downmixing. Additionally, OGG FLAC files can now be played.
+
+* 12-12-2026 [FEAT]: Playback support has been added for OGA and OggPCM files, along with multichannel playback for OGG Vorbis and OggPCM, including surround sound and Ambisonics support.
