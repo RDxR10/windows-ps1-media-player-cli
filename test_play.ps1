@@ -4492,13 +4492,13 @@ try {
     if (-not [Environment]::UserInteractive) {
         Report 'SKIP' 'Video window smoke test (GUI)' 'no interactive desktop session'
         foreach ($ext in '.mp4', '.mkv', '.avi', '.mov', '.wmv', '.m4v') {
-            Report 'SKIP' "MFPlay codec: video $ext" 'no interactive desktop session'
+            Report 'SKIP' "GUI codec: video $ext" 'no interactive desktop session'
         }
     }
     elseif ([System.Threading.Thread]::CurrentThread.ApartmentState -ne 'STA') {
         Report 'SKIP' 'Video window smoke test (GUI)' 'child process is not STA'
         foreach ($ext in '.mp4', '.mkv', '.avi', '.mov', '.wmv', '.m4v') {
-            Report 'SKIP' "MFPlay codec: video $ext" 'child process is not STA'
+            Report 'SKIP' "GUI codec: video $ext" 'child process is not STA'
         }
     }
     else {
@@ -4545,11 +4545,15 @@ try {
                     $mute = $buttons | Where-Object { $_.Text -eq 'MUTE' } | Select-Object -First 1
                     if ($mute) { $mute.PerformClick(); $script:gui.MuteOn = $mute.Text; $mute.PerformClick(); $script:gui.MuteOff = $mute.Text }
                     $volBar = $bars | Where-Object { $_.Maximum -eq 100 } | Select-Object -First 1
-                    if ($volBar) { $volBar.Value = 40; $script:gui.VolStatus = $status.Text }
+                    if ($volBar) { $volBar.Value = 40; $script:gui.VolStatus = $status.Text; $script:gui.VolControlError = [NativeMfPlayer]::LastControlError }
                     $full = $buttons | Where-Object { $_.Text -eq 'FULLSCREEN' } | Select-Object -First 1
+					$script:gui.InitialBorder = $form.FormBorderStyle.ToString()
                     if ($full) {
-                        $full.PerformClick(); $script:gui.FullOn = $form.FormBorderStyle.ToString()
-                        $full.PerformClick(); $script:gui.FullOff = $form.FormBorderStyle.ToString()
+						$full.PerformClick()
+						$script:gui.FullOn = $form.FormBorderStyle.ToString()
+						$form.Activate()
+						[System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+						$script:gui.FullOff = $form.FormBorderStyle.ToString()
                     }
 
                     # Exercise the actual Form.KeyDown shortcuts, not just button handlers.
@@ -4583,7 +4587,7 @@ try {
                     # Run the seek-to-end control last; it can naturally finish
                     # this short clip and would make subsequent key checks flaky.
                     $skip = $buttons | Where-Object { $_.Text -eq '10s >>' } | Select-Object -First 1
-                    if ($skip) { $skip.PerformClick(); $script:gui.SkipStatus = $status.Text }
+                    if ($skip) { $currentTimeLabel = $labels | Where-Object { $_.Name -eq 'currentTime' } | Select-Object -First 1; $script:gui.TimeBeforeSkip = if ($currentTimeLabel) { $currentTimeLabel.Text } else { '' }; $skip.PerformClick(); $script:gui.SkipStatus = $status.Text; $script:gui.SkipControlError = [NativeMfPlayer]::LastControlError; $script:gui.SkipTime = if ($currentTimeLabel) { $currentTimeLabel.Text } else { '' } }
                     $form.Close()
                 }
             }
@@ -4621,27 +4625,29 @@ try {
             Need ($script:gui.MuteOff -eq 'MUTE') "unmuted caption '$($script:gui.MuteOff)'"
         }
         T 'GUI: volume slider and +10 s skip do not raise errors' {
-            Need ($script:gui.VolStatus -eq 'Playing') "status after volume change: '$($script:gui.VolStatus)'"
-            Need ($script:gui.SkipStatus -match 'forward') "status after skip: '$($script:gui.SkipStatus)'"
+            Need (-not $script:gui.VolControlError) "volume change raised an error: $($script:gui.VolControlError)"
+            Need (-not $script:gui.SkipControlError) "skip raised an error: $($script:gui.SkipControlError)"
+            Need (-not [NativeMfPlayer]::LastControlError) "a GUI control raised an error: $([NativeMfPlayer]::LastControlError)"
+            Need ($script:gui.SkipTime -eq '00:12' -and $script:gui.SkipTime -ne $script:gui.TimeBeforeSkip) "+10s skip did not advance to the end; before '$($script:gui.TimeBeforeSkip)', after '$($script:gui.SkipTime)'"
         }
         T 'GUI: fullscreen button toggles the window border and restores it' {
             Need ($script:gui.FullOn -eq 'None') "fullscreen border was '$($script:gui.FullOn)'"
-            Need ($script:gui.FullOff -ne 'None') "border after leaving fullscreen: '$($script:gui.FullOff)'"
+            Need ($script:gui.FullOff -eq $script:gui.InitialBorder) "restored border '$($script:gui.FullOff)' differs from initial '$($script:gui.InitialBorder)'"
         }
         T 'GUI: Space, M, F and Escape keyboard shortcuts work' {
             Need ($script:gui.KeyboardPause -eq 'Paused') "Space did not pause: '$($script:gui.KeyboardPause)'"
             Need ($script:gui.KeyboardResume -eq 'Playing') "Space did not resume: '$($script:gui.KeyboardResume)'"
             Need $script:gui.KeyboardMute 'M did not toggle mute'
             Need ($script:gui.KeyboardFullscreen -eq 'None') "F did not enter fullscreen: '$($script:gui.KeyboardFullscreen)'"
-            Need ($script:gui.KeyboardRestored -ne 'None') "Escape did not restore window: '$($script:gui.KeyboardRestored)'"
+            Need ($script:gui.KeyboardRestored -eq $script:gui.InitialBorder) "Escape restored '$($script:gui.KeyboardRestored)', expected '$($script:gui.InitialBorder)'"
         }
 
-        # Open each automatically provisioned video format in the real MFPlay video window.
+        # Open each automatically provisioned video format in the real Media Engine video window.
         foreach ($ext in @($videoFixtureBase64.Keys | Where-Object { $_ -ne '.mp4' })) {
             $fixtureName = 'video_' + $ext.TrimStart('.') + $ext
             $videoFixture = Get-MediaFixture -Name $fixtureName -Base64 $videoFixtureBase64[$ext]
             if (-not $videoFixture) {
-                Report 'FAIL' "MFPlay codec: video $ext" 'could not create the embedded test fixture'
+                Report 'FAIL' "GUI codec: video $ext" 'could not create the embedded test fixture'
                 continue
             }
 
@@ -4672,7 +4678,7 @@ try {
                                 $stack.Push($ch)
                             }
                         }
-                        $statusLabel = $labels | Where-Object { $_.Text -in @('Playing', 'Playback error', 'Paused', 'Finished') } | Select-Object -First 1
+                        $statusLabel = $labels | Where-Object { $_.Text -in @('Playing', 'Paused', 'Finished') -or $_.Text.StartsWith('Playback error') } | Select-Object -First 1
                         $status = if ($statusLabel) { $statusLabel.Text } else { '<missing>' }
                         $script:videoProbe.Status = $status
                         if ($status -ne '<missing>') { $script:videoProbe.Statuses += $status }
@@ -4680,7 +4686,14 @@ try {
                         $script:videoProbe.Times = @($timeLabels | ForEach-Object { $_.Text })
                         # Embedded clips are intentionally very short, so their mm:ss
                         # display can remain 00:00 even when playback starts correctly.
-                        if ($status -eq 'Finished' -or $status -eq 'Playback error') {
+                        if ($status.StartsWith('Playback error')) {
+                            $script:videoProbe.PlaybackError = $status
+                            $probeTimer.Stop()
+                            $form.Close()
+                        }
+                        elseif ($status -eq 'Finished') {
+                            # Short test media may finish between polling ticks; the PLAYING event is recorded by NativeMfPlayer.
+                            $script:videoProbe.Finished = $true
                             $probeTimer.Stop()
                             $form.Close()
                         }
@@ -4703,8 +4716,8 @@ try {
                 Need (-not $script:videoProbe.Error) $script:videoProbe.Error
                 Need (-not $script:videoProbe.Guard) 'video window did not respond before timeout'
                 Need ($script:videoProbe.Title -eq [System.IO.Path]::GetFileName($videoFixture)) "window title '$($script:videoProbe.Title)'"
-                Need ($script:videoProbe.Statuses -contains 'Playing') "Playing state was never observed (states: $($script:videoProbe.Statuses -join ', '))"
-                Need (-not ($script:videoProbe.Statuses -contains 'Playback error')) 'player reported a playback error'
+                Need ([NativeMfPlayer]::LastPlaybackStarted) "Media Engine never raised PLAYING; states: $($script:videoProbe.Statuses -join ', '); error: $($script:videoProbe.PlaybackError)"
+                Need (-not $script:videoProbe.PlaybackError) "player reported: $($script:videoProbe.PlaybackError)"
                 Need ($script:videoProbe.Times.Count -ge 2) 'time labels were not populated'
             }
         }
@@ -4718,7 +4731,7 @@ finally {
 
 if (-not $onWindows) {
     Skip-Case 'Embedded C# compiles; COM interface layout; video player internals' 'Windows only (needs mfplay.dll / WinForms)'
-    Skip-Case 'Real MFPlay playback, queue transitions, application startup and video tests' 'Windows only'
+    Skip-Case 'Real Media Engine playback, queue transitions, application startup and video tests' 'Windows only'
 }
 else {
     $csFile = Join-Path $script:Tmp 'embedded.cs'
