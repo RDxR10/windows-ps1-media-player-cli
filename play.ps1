@@ -18,7 +18,7 @@ $ErrorActionPreference = 'Stop'
 $MediaDir = $PSScriptRoot
 if ([string]::IsNullOrWhiteSpace($MediaDir)) { $MediaDir = (Get-Location).Path }
 
-$AudioExt = @('.mp3', '.wav', '.flac', '.m4a', '.m4b', '.aac', '.wma', '.ogg', '.opus', '.aiff', '.aif', '.aifc', '.alac', '.caf')
+$AudioExt = @('.mp3', '.wav', '.flac', '.m4a', '.m4b', '.aac', '.wma', '.ogg', '.oga', '.opus', '.aiff', '.aif', '.aifc', '.alac', '.caf')
 $VideoExt = @('.mp4', '.mkv', '.avi', '.mov', '.wmv', '.m4v')
 $AllExt   = $AudioExt + $VideoExt
 
@@ -2179,13 +2179,44 @@ public static class OpusMftDecoder
             float.IsNaN(backCenterGain) || float.IsInfinity(backCenterGain) || backCenterGain < 0 || backCenterGain > 2 ||
             float.IsNaN(lfeGain) || float.IsInfinity(lfeGain) || lfeGain < 0 || lfeGain > 2 ||
             float.IsNaN(outputGain) || float.IsInfinity(outputGain) || outputGain < 0 || outputGain > 1)
-            throw new ArgumentOutOfRangeException("downmix gain", "downmix gains are outside their supported ranges");
-        if (mask == 0) mask = WaveMask(ch);   // unknown layout: assume WAVE order
-        int[] role = new int[ch];   // 0=L 1=R 2=C 3=LFE 4=back/side L 5=back/side R 6=back centre
-        int[] bits = { 0x1, 0x2, 0x4, 0x8, 0x10, 0x20, 0x100, 0x200, 0x400 };
-        int[] roles = { 0, 1, 2, 3, 4, 5, 6, 4, 5 };
-        int c = 0;
-        for (int i = 0; i < bits.Length && c < ch; i++) if ((mask & bits[i]) != 0) role[c++] = roles[i];
+            throw new ArgumentOutOfRangeException("downmix gain", "downmix gains are outside their supported ranges");		
+        if (mask == 0 && ch == 1)
+		{
+			mask = 0x0004; // Unspecified stereo: preserve left/right positions.
+		}
+		else if (mask == 0 && ch == 2)
+		{
+			mask = 0x0003; // Unspecified stereo: front left/right.
+		}
+		else if (mask == 0)
+		{
+			mask = WaveMask(ch);
+		}
+        //int[] role = new int[ch];   // 0=L 1=R 2=C 3=LFE 4=back/side L 5=back/side R 6=back centre
+        int[] bits = { 0x0001, 0x0002, 0x0004, 0x0008, 0x0010, 0x0020, 0x0040, 0x0080, 0x0100, 0x0200, 0x0400 };
+        int[] roles = { 0, 1, 2, 3, 4, 5, 0, 1, 6, 4, 5 };
+        //int c = 0;
+		int[] channelRoles = new int[ch];
+		int channelIndex = 0;
+		int recognizedMask = 0;
+		for (int i = 0; i < bits.Length; i++)
+			recognizedMask |= bits[i];
+		if ((mask & ~recognizedMask) != 0)
+		{
+			throw new InvalidDataException("The speaker mask contains unsupported speaker positions.");
+		}
+		for (int i = 0; i < bits.Length; i++)
+		{
+			if ((mask & bits[i]) == 0)
+				continue;
+			if (channelIndex >= ch)
+				throw new InvalidDataException("The speaker mask contains more positions than the number of audio channels.");
+			channelRoles[channelIndex++] = roles[i];
+		}
+		if (channelIndex != ch)
+		{
+			throw new InvalidDataException("The speaker mask does not match the number of audio channels.");
+		}
         int frames = pcm.Length / (ch * 2);
         byte[] o = new byte[frames * 4];
         for (int f = 0; f < frames; f++)
@@ -2194,7 +2225,7 @@ public static class OpusMftDecoder
             for (int k = 0; k < ch; k++)
             {
                 float v = (short)(pcm[(f * ch + k) * 2] | pcm[(f * ch + k) * 2 + 1] << 8);
-                switch (role[k])
+                switch (channelRoles[k])
                 {
                     case 0: l += v; break;
                     case 1: r += v; break;
@@ -2206,6 +2237,19 @@ public static class OpusMftDecoder
                 }
             }
             l *= outputGain; r *= outputGain;
+			float positivePeak = Math.Max(
+				Math.Max(l, 0.0f),
+				Math.Max(r, 0.0f));
+			float negativePeak = Math.Max(
+				Math.Max(-l, 0.0f),
+				Math.Max(-r, 0.0f));
+			float limiterGain = 1.0f;
+			if (positivePeak > 32767.0f)
+				limiterGain = Math.Min(limiterGain, 32767.0f / positivePeak);
+			if (negativePeak > 32768.0f)
+				limiterGain = Math.Min(limiterGain, 32768.0f / negativePeak);
+			l *= limiterGain;
+			r *= limiterGain;
             int sl = (int)Math.Round(l), sr = (int)Math.Round(r);
             if (sl > 32767) sl = 32767; else if (sl < -32768) sl = -32768;
             if (sr > 32767) sr = 32767; else if (sr < -32768) sr = -32768;
@@ -2673,6 +2717,467 @@ public static class OpusMftDecoder
 }
 
 // ---- Managed audio decoders --------------------------
+
+// ---- OggPCM (Xiph OggPCM Draft 2 mapping) ------------------------------
+// Retains the comment packet and every optional header while decoding the
+// interleaved PCM payload. Channel-map metadata is parsed and retained; raw
+// channel order is preserved unless a renderer explicitly applies a map.
+internal static class OggPcmDecoder
+{
+    public static byte[] LastMainHeader { get; private set; }
+    public static byte[] LastCommentPacket { get; private set; }
+    public static string LastVendor { get; private set; }
+    public static string[] LastComments { get; private set; }
+    public static byte[][] LastExtraHeaders { get; private set; }
+    public static int LastCommentTrailingBytes { get; private set; }
+    public static string LastHeaderSummary { get; private set; }
+
+    private static uint LE32(byte[] b, ref int o)
+    {
+        if (o < 0 || o > b.Length - 4) throw new InvalidDataException("truncated OggPCM comment field");
+        uint v = (uint)(b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24));
+        o += 4; return v;
+    }
+    private static string ReadUtf8(byte[] b, ref int o, uint count)
+    {
+        if (count > Int32.MaxValue || o < 0 || count > (uint)(b.Length - o))
+            throw new InvalidDataException("truncated OggPCM comment string");
+        string value = new UTF8Encoding(false, true).GetString(b, o, (int)count);
+        o += (int)count; return value;
+    }
+    private static void ParseComments(byte[] packet)
+    {
+        if (packet == null) throw new InvalidDataException("missing OggPCM comment packet");
+        int o = 0;
+        uint vendorLength = LE32(packet, ref o);
+        LastVendor = ReadUtf8(packet, ref o, vendorLength);
+        uint count = LE32(packet, ref o);
+        if (count > 100000) throw new InvalidDataException("OggPCM comment count is unreasonable");
+        List<string> comments = new List<string>();
+        for (uint i = 0; i < count; i++)
+        {
+            uint n = LE32(packet, ref o);
+            comments.Add(ReadUtf8(packet, ref o, n));
+        }
+        // Keep any trailing bytes too: the packet is retained by the Ogg reader
+        // contract only through parsed values, so non-empty trailing data is
+        // recorded in the summary instead of being silently interpreted.
+        LastCommentTrailingBytes = packet.Length - o;
+        LastCommentPacket = (byte[])packet.Clone();
+        LastComments = comments.ToArray();
+    }
+    private static string DescribeExtraHeader(byte[] h, int index, int channels)
+    {
+        if (h == null || h.Length < 4) return "extra header " + index + ": shorter than header ID";
+        uint id = BinaryRead.BE32(h, 0);
+        if (id == 0 || id == 1)
+        {
+            if (h.Length < 8) return "extra header " + index + ": truncated channel-map version";
+            int major = BinaryRead.BE16(h, 4), minor = BinaryRead.BE16(h, 6);
+            int stride = id == 0 ? 8 : 12;
+            if ((h.Length - 8) % stride != 0) return "extra header " + index + ": malformed channel-map entries";
+            int entries = (h.Length - 8) / stride;
+            for (int n = 0, o = 8; n < entries; n++, o += stride)
+            {
+                uint physical = BinaryRead.BE32(h, o);
+                if (physical >= channels) return "extra header " + index + ": channel index " + physical + " is outside the stream";
+            }
+            return "extra header " + index + ": " + (id == 0 ? "channel mapping" : "channel conversion") +
+                " v" + major + "." + minor + ", " + entries + " entr(y/ies)";
+        }
+        return "extra header " + index + ": unknown ID 0x" + id.ToString("X8") + " (retained)";
+    }
+    public static bool IsOggPcm(string path)
+    {
+        try
+        {
+            using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                OggPacketReader ogg = new OggPacketReader(new BufferedStream(fs, 4096));
+                byte[] p = ogg.NextPacket();
+                return p != null && p.Length >= 8 && Encoding.ASCII.GetString(p, 0, 8) == "PCM     ";
+            }
+        }
+        catch { return false; }
+    }
+    // Convert OggPCM logical channel types to Windows speaker-mask bits.
+    // Only direct speaker feeds are handled here; conversion matrices are separate.
+    private static bool TryGetWaveSpeakerBit(uint type, out int bit)
+    {
+        switch (type)
+        {
+            case 0x00000000: bit = 0x0001; return true; // Stereo left / front left
+            case 0x00000001: bit = 0x0002; return true; // Stereo right / front right
+            case 0x00000002: bit = 0x0040; return true; // Quad front left
+            case 0x00000003: bit = 0x0080; return true; // Quad front right
+            case 0x00000100: bit = 0x0004; return true; // Screen center
+            case 0x00000102: bit = 0x0004; return true; // Front center
+            case 0x00000200: bit = 0x0008; return true; // LFE
+            case 0x00000300: bit = 0x0010; return true; // ITU back left
+            case 0x00000301: bit = 0x0020; return true; // ITU back right
+            case 0x0000030A: bit = 0x0010; return true; // Back stereo left
+            case 0x0000030B: bit = 0x0020; return true; // Back stereo right
+            case 0x00000500: bit = 0x0100; return true; // Back center
+            case 0x00000600: bit = 0x0200; return true; // Side left
+            case 0x00000601: bit = 0x0400; return true; // Side right
+            default: bit = 0; return false;
+        }
+    }
+
+    // Produces PCM channel order in ascending WAVE speaker-mask bit order.
+    private static bool BuildSpeakerOrder(uint[] logicalTypes, int channels,
+        out int[] outputToInput, out int channelMask)
+    {
+        outputToInput = null;
+        channelMask = 0;
+        if (logicalTypes == null || logicalTypes.Length != channels) return false;
+
+        Dictionary<int, int> sourceForSpeaker = new Dictionary<int, int>();
+        for (int input = 0; input < channels; input++)
+        {
+            int bit;
+            if (!TryGetWaveSpeakerBit(logicalTypes[input], out bit)) return false;
+            // OggPCM specifies that the first channel associated with a logical
+            // channel type is the one that defines that type.
+            if (!sourceForSpeaker.ContainsKey(bit)) sourceForSpeaker.Add(bit, input);
+        }
+
+        int[] targetBits;
+        switch (channels)
+        {
+            case 1: targetBits = new int[] { 0x0004 }; break; // mono center
+            case 2: targetBits = new int[] { 0x0001, 0x0002 }; break;
+            case 6: targetBits = new int[] { 0x0001, 0x0002, 0x0004, 0x0008, 0x0010, 0x0020 }; break;
+            case 7: targetBits = new int[] { 0x0001, 0x0002, 0x0004, 0x0008, 0x0010, 0x0020, 0x0100 }; break;
+            case 8: targetBits = new int[] { 0x0001, 0x0002, 0x0004, 0x0008, 0x0010, 0x0020, 0x0200, 0x0400 }; break;
+            default: return false;
+        }
+
+        int[] order = new int[channels];
+        int mask = 0;
+        for (int output = 0; output < channels; output++)
+        {
+            int input;
+            if (!sourceForSpeaker.TryGetValue(targetBits[output], out input)) return false;
+            order[output] = input;
+            mask |= targetBits[output];
+        }
+        if (sourceForSpeaker.Count != channels) return false;
+        outputToInput = order;
+        channelMask = mask;
+        return true;
+    }
+
+private static bool TryBuildDefaultSpeakerOrder(int channels,
+        out int[] outputToInput, out int channelMask)
+    {
+        uint[] logicalTypes = null;
+        switch (channels)
+        {
+            case 1: logicalTypes = new uint[] { 0x00000100 }; break;
+            case 2: logicalTypes = new uint[] { 0x00000000, 0x00000001 }; break;
+            case 6: logicalTypes = new uint[] { 0x00000000, 0x00000001, 0x00000100, 0x00000200, 0x00000300, 0x00000301 }; break;
+            case 7: logicalTypes = new uint[] { 0x00000000, 0x00000001, 0x00000100, 0x00000200, 0x00000300, 0x00000301, 0x00000500 }; break;
+            case 8: logicalTypes = new uint[] { 0x00000000, 0x00000001, 0x00000100, 0x00000200, 0x0000030A, 0x0000030B, 0x00000600, 0x00000601 }; break;
+            default:
+                outputToInput = null; channelMask = 0; return false;
+        }
+        return BuildSpeakerOrder(logicalTypes, channels, out outputToInput, out channelMask);
+    }
+
+private static bool TrySpeakerBit(uint logical, out int bit)
+    {
+        return TryGetWaveSpeakerBit(logical, out bit);
+    }
+
+    // Builds a physical-input -> WAVE-speaker matrix from either OggPCM mapping
+    // header. Unsupported logical channel types cause this alternative to be skipped.
+    private static bool TryBuildMatrixHeader(byte[] h, int inputChannels,
+        out double[,] matrix, out int outputChannels, out int channelMask)
+    {
+        matrix = null; outputChannels = 0; channelMask = 0;
+        if (h == null || h.Length < 8) return false;
+        uint id = BinaryRead.BE32(h, 0);
+        int stride = id == 0 ? 8 : (id == 1 ? 12 : 0);
+        if (stride == 0 || BinaryRead.BE16(h, 4) != 0 || BinaryRead.BE16(h, 6) != 0 ||
+            (h.Length - 8) % stride != 0) return false;
+
+        SortedDictionary<int, double[]> routes = new SortedDictionary<int, double[]>();
+        HashSet<string> seenPairs = new HashSet<string>();
+        bool[] directPhysical = new bool[inputChannels];
+        HashSet<uint> directLogical = new HashSet<uint>();
+        for (int o = 8; o < h.Length; o += stride)
+        {
+            uint physical = BinaryRead.BE32(h, o);
+            uint logical = BinaryRead.BE32(h, o + 4);
+            if (physical >= (uint)inputChannels) return false;
+            int bit;
+            if (!TrySpeakerBit(logical, out bit)) return false;
+
+            if (id == 0)
+            {
+                if (directPhysical[(int)physical]) continue;
+                directPhysical[(int)physical] = true;
+                if (!directLogical.Add(logical)) continue;
+            }
+            string pair = physical.ToString() + ":" + logical.ToString();
+            if (!seenPairs.Add(pair)) continue; // first coefficient for pair wins
+            double coefficient = id == 0 ? 1.0 : unchecked((int)BinaryRead.BE32(h, o + 8)) / 65536.0;
+            double[] row;
+            if (!routes.TryGetValue(bit, out row))
+            {
+                row = new double[inputChannels];
+                routes.Add(bit, row);
+            }
+            row[(int)physical] += coefficient;
+            if (id == 0) directPhysical[(int)physical] = true;
+        }
+
+        if (routes.Count == 0 || routes.Count > 8) return false;
+        matrix = new double[routes.Count, inputChannels];
+        int r = 0;
+        foreach (KeyValuePair<int, double[]> item in routes)
+        {
+            channelMask |= item.Key;
+            for (int c = 0; c < inputChannels; c++) matrix[r, c] = item.Value[c];
+            r++;
+        }
+        outputChannels = routes.Count;
+        return true;
+    }
+
+    private static bool TryBuildDefaultMatrix(int inputChannels,
+        out double[,] matrix, out int outputChannels, out int channelMask)
+    {
+        matrix = null; outputChannels = 0; channelMask = 0;
+        int[] order;
+        int ignoredMask;
+        if (TryBuildDefaultSpeakerOrder(inputChannels, out order, out ignoredMask))
+        {
+            matrix = new double[inputChannels, inputChannels];
+            for (int o = 0; o < inputChannels; o++) matrix[o, order[o]] = 1.0;
+            outputChannels = inputChannels; channelMask = ignoredMask;
+            return true;
+        }
+
+        // OggPCM defaults 3- and 4-channel streams to first-order
+        // pantophonic/periphonic Ambisonics (W,X,Y[,Z]). Render the horizontal
+        // component to stereo; Z is not representable in a two-speaker output.
+        if (inputChannels == 3 || inputChannels == 4)
+        {
+            const double q = 0.7071067811865476;
+            matrix = new double[2, inputChannels];
+            matrix[0, 0] = 1.0; matrix[1, 0] = 1.0; // W -> center -> L/R
+            matrix[0, 1] = q;   matrix[1, 1] = q;   // X
+            matrix[0, 2] = q;   matrix[1, 2] = -q;  // Y
+            outputChannels = 2; channelMask = 0x0003;
+            return true;
+        }
+        return false;
+    }
+
+    private static bool TryBuildOutputMatrix(List<byte[]> headers, int inputChannels,
+        out double[,] matrix, out int outputChannels, out int channelMask, out string error)
+    {
+        matrix = null; outputChannels = 0; channelMask = 0; error = null;
+        bool mappingPresent = false;
+        for (int i = 0; i < headers.Count; i++)
+        {
+            byte[] h = headers[i];
+            if (h == null || h.Length < 4) continue;
+            uint id = BinaryRead.BE32(h, 0);
+            if (id != 0 && id != 1) continue;
+            mappingPresent = true;
+            if (TryBuildMatrixHeader(h, inputChannels, out matrix, out outputChannels, out channelMask))
+                return true;
+        }
+        if (mappingPresent)
+        {
+            error = "OggPCM contains channel mapping metadata, but none of its mapping alternatives can be rendered by this player";
+            return false;
+        }
+        if (TryBuildDefaultMatrix(inputChannels, out matrix, out outputChannels, out channelMask))
+            return true;
+        error = "OggPCM has no supported default speaker layout for " + inputChannels + " channels";
+        return false;
+    }
+
+    public static string Decode(string path, out byte[] pcm, out int channels, out int rate, out int channelMask)
+    {
+        pcm = null; channels = 0; rate = 0; channelMask = 0;
+        LastMainHeader = null; LastCommentPacket = null; LastVendor = null; LastComments = new string[0]; LastExtraHeaders = new byte[0][]; LastCommentTrailingBytes = 0; LastHeaderSummary = null;
+        try
+        {
+            using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 65536))
+            using (MemoryStream output = new MemoryStream())
+            {
+                OggPacketReader ogg = new OggPacketReader(new BufferedStream(fs, 65536));
+                byte[] h = ogg.NextPacket();
+                if (h == null || h.Length < 28 || Encoding.ASCII.GetString(h, 0, 8) != "PCM     ")
+                    return "missing or invalid OggPCM main header";
+                LastMainHeader = (byte[])h.Clone();
+                int major = BinaryRead.BE16(h, 8), minor = BinaryRead.BE16(h, 10);
+                if (major != 0) return "unsupported OggPCM major version " + major;
+                uint fmt = BinaryRead.BE32(h, 12), hz = BinaryRead.BE32(h, 16);
+                int significant = h[20], ch = h[21];
+                int maxFrames = BinaryRead.BE16(h, 22);
+                uint extraHeaders = BinaryRead.BE32(h, 24);
+                if (ch < 1 || ch > 8) return "OggPCM playback supports 1 to 8 channels; stream declares " + ch;
+                if (hz < 1000 || hz > 384000) return "invalid OggPCM sample rate";
+                int bytesPerSample;
+                switch (fmt)
+                {
+                    case 0x00: case 0x01: case 0x10: case 0x11: bytesPerSample = 1; break;
+                    case 0x02: case 0x03: bytesPerSample = 2; break;
+                    case 0x04: case 0x05: bytesPerSample = 3; break;
+                    case 0x06: case 0x07: case 0x20: case 0x21: bytesPerSample = 4; break;
+                    case 0x22: case 0x23: bytesPerSample = 8; break;
+                    default: return "unsupported OggPCM format ID 0x" + fmt.ToString("X8");
+                }
+                int containerBits = bytesPerSample * 8;
+                if (significant != 0 && (significant < 1 || significant > containerBits))
+                    return "invalid OggPCM significant-bit count";
+                byte[] comment = ogg.NextPacket();
+                if (comment == null) return "missing OggPCM comment packet";
+                ParseComments(comment);
+                if (extraHeaders > 1024) return "OggPCM extra-header count is unreasonable";
+                List<byte[]> extra = new List<byte[]>();
+                List<string> descriptions = new List<string>();
+                for (uint i = 0; i < extraHeaders; i++)
+                {
+                    byte[] eh = ogg.NextPacket();
+                    if (eh == null) return "truncated OggPCM extra headers";
+                    extra.Add((byte[])eh.Clone());
+                    descriptions.Add(DescribeExtraHeader(eh, (int)i, ch));
+                }
+                LastExtraHeaders = extra.ToArray();
+                double[,] channelMatrix;
+                int outputChannels;
+                string mappingError;
+                if (!TryBuildOutputMatrix(extra, ch, out channelMatrix, out outputChannels, out channelMask, out mappingError))
+                    return mappingError;
+                LastHeaderSummary = "OggPCM v" + major + "." + minor + "; " + ch +
+                    " input channel(s), " + outputChannels + " output channel(s); speaker mask 0x" + channelMask.ToString("X") + "; " + hz +
+                    " Hz; format 0x" + fmt.ToString("X8") + "; " + (significant == 0 ? containerBits : significant) +
+                    " significant bit(s); max frames/packet " + (maxFrames == 0 ? 65536 : maxFrames) +
+                    "; vendor: " + (LastVendor ?? "") + "; comments: " + LastComments.Length;
+                if (LastCommentTrailingBytes != 0) LastHeaderSummary += "; comment packet has " + LastCommentTrailingBytes + " trailing byte(s)";
+                if (descriptions.Count != 0) LastHeaderSummary += "; " + String.Join("; ", descriptions.ToArray());
+
+                int frameBytes = checked(ch * bytesPerSample);
+                byte[] packet;
+                long totalFrames = 0;
+                while ((packet = ogg.NextPacket()) != null)
+                {
+                    if (packet.Length % frameBytes != 0)
+                        return "OggPCM data packet contains an incomplete interleaved frame (" + packet.Length + " byte(s), frame size " + frameBytes + ")";
+                    int frames = packet.Length / frameBytes;
+                    int packetLimit = maxFrames == 0 ? 65536 : maxFrames;
+                    if (frames > packetLimit)
+                        return "OggPCM data packet exceeds the declared maximum of " + packetLimit + " frame(s)";
+                    if (frames == 0) continue;
+                    if (output.Length + (long)frames * outputChannels * 2 > Int32.MaxValue)
+                        return "decoded OggPCM audio is too large for in-memory playback";
+                    byte[] converted = new byte[frames * outputChannels * 2];
+                    short[] inputFrame = new short[ch];
+                    for (int frame = 0; frame < frames; frame++)
+                    {
+                        for (int inputChannel = 0; inputChannel < ch; inputChannel++)
+                        {
+                            int src = checked((frame * ch + inputChannel) * bytesPerSample);
+                            inputFrame[inputChannel] = ConvertSample(packet, src, fmt, significant, containerBits);
+                        }
+                        for (int outputChannel = 0; outputChannel < outputChannels; outputChannel++)
+                        {
+                            double mixed = 0.0;
+                            for (int inputChannel = 0; inputChannel < ch; inputChannel++)
+                                mixed += inputFrame[inputChannel] * channelMatrix[outputChannel, inputChannel];
+                            int value = (int)Math.Round(mixed);
+                            if (value > 32767) value = 32767; else if (value < -32768) value = -32768;
+                            int dst = checked((frame * outputChannels + outputChannel) * 2);
+                            converted[dst] = (byte)(value & 255);
+                            converted[dst + 1] = (byte)((value >> 8) & 255);
+                        }
+                    }
+                    output.Write(converted, 0, converted.Length);
+                    totalFrames += frames;
+                }
+                long keepFrames = ogg.EosGranule >= 0 ? Math.Min(totalFrames, ogg.EosGranule) : totalFrames;
+                long keepBytes = checked(keepFrames * outputChannels * 2);
+                if (keepBytes <= 0) return "OggPCM stream contains no audio samples";
+                output.SetLength(keepBytes);
+                pcm = output.ToArray(); channels = outputChannels; rate = (int)hz;
+                return null;
+            }
+        }
+        catch (Exception ex) { pcm = null; channels = 0; rate = 0; channelMask = 0; return "OggPCM: " + ex.Message; }
+    }
+    private static short ConvertSample(byte[] b, int o, uint fmt, int significant, int containerBits)
+    {
+        if (fmt == 0x10) return MuLawToPcm(b[o]);
+        if (fmt == 0x11) return ALawToPcm(b[o]);
+        if (fmt == 0x20 || fmt == 0x21)
+        {
+            byte[] t = new byte[4];
+            if (fmt == 0x20) Buffer.BlockCopy(b, o, t, 0, 4);
+            else { t[0] = b[o+3]; t[1] = b[o+2]; t[2] = b[o+1]; t[3] = b[o]; }
+            float f = BitConverter.ToSingle(t, 0);
+            if (Single.IsNaN(f) || Single.IsInfinity(f)) f = 0;
+            if (f > 1) f = 1; if (f < -1) f = -1;
+			double scaled = f < 0 ? f * 32768.0 : f * 32767.0;
+            return (short)Math.Max(-32768, Math.Min(32767, (int)Math.Round(scaled)));
+        }
+        if (fmt == 0x22 || fmt == 0x23)
+        {
+            byte[] t = new byte[8];
+            for (int i = 0; i < 8; i++) t[i] = b[o + (fmt == 0x22 ? i : 7-i)];
+            double d = BitConverter.ToDouble(t, 0);
+            if (Double.IsNaN(d) || Double.IsInfinity(d)) d = 0;
+            if (d > 1) d = 1; if (d < -1) d = -1;
+			double scaled = d < 0 ? d * 32768.0 : d * 32767.0;
+            return (short)Math.Max(-32768, Math.Min(32767, (int)Math.Round(scaled)));
+        }
+        long raw = 0;
+        bool be = fmt == 0x03 || fmt == 0x05 || fmt == 0x07;
+        int bytes = containerBits / 8;
+        if (be) for (int i = 0; i < bytes; i++) raw = (raw << 8) | b[o+i];
+        else for (int i = bytes - 1; i >= 0; i--) raw = (raw << 8) | b[o+i];
+        int valid = significant == 0 ? containerBits : significant;
+        if (fmt == 0x01)
+        {
+            if (valid < containerBits) raw >>= (containerBits - valid);
+            raw -= (1L << (valid - 1));
+        }
+        else
+        {
+            if (bytes == 1) raw = (sbyte)(byte)raw;
+            else if ((raw & (1L << (containerBits - 1))) != 0) raw -= (1L << containerBits);
+            if (valid < containerBits) raw >>= (containerBits - valid);
+        }
+        if (valid > 16) raw >>= (valid - 16);
+        else if (valid < 16) raw <<= (16 - valid);
+        if (raw > 32767) raw = 32767; if (raw < -32768) raw = -32768;
+        return (short)raw;
+    }
+    private static short MuLawToPcm(byte value)
+    {
+        int u = (~value) & 255;
+        int t = ((u & 15) << 3) + 0x84;
+        t <<= (u & 0x70) >> 4;
+        return (short)(((u & 0x80) != 0) ? (0x84 - t) : (t - 0x84));
+    }
+    private static short ALawToPcm(byte value)
+    {
+        int a = value ^ 0x55;
+        int t = (a & 15) << 4;
+        int seg = (a & 0x70) >> 4;
+        if (seg == 0) t += 8;
+        else if (seg == 1) t += 0x108;
+        else { t += 0x108; t <<= seg - 1; }
+        return (short)(((a & 0x80) != 0) ? t : -t);
+    }
+}
+
 public static class AudioDecoders
 {
     // AIFF decoding returns 16-bit PCM in memory.
@@ -2690,7 +3195,7 @@ public static class AudioDecoders
 
 }
 
-// Direct PCM playback for OGG Vorbis, OPUS (via the Windows Opus decoder), supported AIFF/AIFF-C files, and IEEE-float WAVs.
+// Direct PCM playback for OGG Vorbis/PCM, OPUS (via the Windows Opus decoder), supported AIFF/AIFF-C files, and IEEE-float WAVs.
 // Audio is decoded or converted in memory and submitted to Windows waveOut.
 public static class DirectPcmAudioEngine
 {
@@ -2763,12 +3268,38 @@ public static class DirectPcmAudioEngine
         }		
 		catch { Close(); throw; }
     }
+    public static bool IsOggPcm(string path) { return OggPcmDecoder.IsOggPcm(path); }
+    public static string GetOggPcmMetadata()
+    {
+        StringBuilder b = new StringBuilder();
+        if (!String.IsNullOrEmpty(OggPcmDecoder.LastHeaderSummary)) b.Append(OggPcmDecoder.LastHeaderSummary);
+        if (!String.IsNullOrEmpty(OggPcmDecoder.LastVendor)) b.Append("\nVendor: ").Append(OggPcmDecoder.LastVendor);
+        string[] comments = OggPcmDecoder.LastComments;
+        for (int i = 0; comments != null && i < comments.Length; i++) b.Append("\n").Append(comments[i]);
+        return b.ToString();
+    }
+    public static byte[] GetOggPcmMainHeader() { return OggPcmDecoder.LastMainHeader == null ? null : (byte[])OggPcmDecoder.LastMainHeader.Clone(); }
+    public static byte[] GetOggPcmCommentPacket() { return OggPcmDecoder.LastCommentPacket == null ? null : (byte[])OggPcmDecoder.LastCommentPacket.Clone(); }
+    public static byte[][] GetOggPcmExtraHeaders()
+    {
+        byte[][] source = OggPcmDecoder.LastExtraHeaders;
+        byte[][] copy = new byte[source == null ? 0 : source.Length][];
+        for (int i = 0; i < copy.Length; i++) copy[i] = (byte[])source[i].Clone();
+        return copy;
+    }
+    public static void OpenOggPcm(string path)
+    {
+        byte[] data; int ch, hz, channelMask;
+        string error = OggPcmDecoder.Decode(path, out data, out ch, out hz, out channelMask);
+        if (error != null) throw new InvalidOperationException(error);
+        OpenPcm(data, ch, hz, 16, channelMask);
+    }
     public static void Open(string path)
     {
-        byte[] data; int ch, hz;
-        string error = VorbisDecoder.Decode(path, out data, out ch, out hz);
+        byte[] data; int ch, hz, mask;
+        string error = VorbisDecoder.Decode(path, out data, out ch, out hz, out mask);
         if (error != null) throw new InvalidOperationException("Vorbis decoder: " + error);
-        OpenPcm(data, ch, hz);
+        OpenPcm(data, ch, hz, 16, mask);
     }
     // True when the Ogg file's first packet is an OpusHead (an Opus stream stored in a .ogg file).
     public static bool IsOggOpus(string path)
@@ -3857,9 +4388,26 @@ internal static class VorbisDecoder
 {
     private static int Ilog(int x) { int r = 0; while (x > 0) { r++; x >>= 1; } return r; }
 
-    public static string Decode(string inPath, out byte[] pcm, out int outputChannels, out int outputRate)
+    // Vorbis I mapping type 0 channel order -> ascending WAVE speaker-mask order.
+    private static bool TryGetWaveOrder(int ch, out int[] outputToInput, out int mask)
     {
-        pcm = null; outputChannels = 0; outputRate = 0;
+        switch (ch)
+        {
+            case 1: outputToInput = new int[] { 0 }; mask = 0x0004; return true;
+            case 2: outputToInput = new int[] { 0, 1 }; mask = 0x0003; return true;
+            case 3: outputToInput = new int[] { 0, 2, 1 }; mask = 0x0007; return true;
+            case 4: outputToInput = new int[] { 0, 1, 2, 3 }; mask = 0x0033; return true;
+            case 5: outputToInput = new int[] { 0, 2, 1, 3, 4 }; mask = 0x0037; return true;
+            case 6: outputToInput = new int[] { 0, 2, 1, 5, 3, 4 }; mask = 0x003F; return true;
+            case 7: outputToInput = new int[] { 0, 2, 1, 6, 5, 3, 4 }; mask = 0x070F; return true;
+            case 8: outputToInput = new int[] { 0, 2, 1, 7, 5, 6, 3, 4 }; mask = 0x063F; return true;
+            default: outputToInput = null; mask = 0; return false;
+        }
+    }
+
+    public static string Decode(string inPath, out byte[] pcm, out int outputChannels, out int outputRate, out int outputMask)
+    {
+        pcm = null; outputChannels = 0; outputRate = 0; outputMask = 0;
         using (FileStream fin = new FileStream(inPath, FileMode.Open, FileAccess.Read, FileShare.Read, 65536))
         using (MemoryStream fout = new MemoryStream())
         {
@@ -3874,7 +4422,9 @@ internal static class VorbisDecoder
             int rate = p[12] | p[13] << 8 | p[14] << 16 | p[15] << 24;
             if (rate < 8000 || rate > 192000) return "unsupported Vorbis sample rate";
             int bs0 = 1 << (p[28] & 15), bs1 = 1 << (p[28] >> 4);
-            if (channels < 1 || channels > 2) return "only mono/stereo Vorbis is supported (found " + channels + " channels)";
+            int[] outputToInput;
+            if (channels < 1 || channels > 8 || !TryGetWaveOrder(channels, out outputToInput, out outputMask))
+                return "Vorbis mapping type 0 playback supports 1 to 8 channels (found " + channels + ")";
             if (bs0 < 64 || bs1 < bs0 || bs1 > 8192) return "bad Vorbis block sizes";
 
             p = ogg.NextPacket();                                  // comment header
@@ -4055,8 +4605,9 @@ internal static class VorbisDecoder
                     int w = 0;
                     for (int t = 0; t < L; t++)
                     {
-                        for (int c = 0; c < channels; c++)
+                        for (int outCh = 0; outCh < channels; outCh++)
                         {
+                            int c = outputToInput[outCh];
                             float v = 0;
                             int pi = prevN / 2 + t; if (pi < prevN) v += prev[c][pi];
                             int ci = n / 2 - L + t; if (ci >= 0) v += cur[c][ci];
@@ -6668,7 +7219,7 @@ function Get-PlayablePath {
     $ext = [System.IO.Path]::GetExtension($File).ToLowerInvariant()
 
     # Ogg FLAC uses Ogg as its container; rebuild the native FLAC stream for MFPlay.
-    if (($ext -eq '.ogg') -and [OggFlacRemuxer]::IsOggFlac($File)) {
+    if (($ext -eq '.ogg' -or $ext -eq '.oga') -and [OggFlacRemuxer]::IsOggFlac($File)) {
         $flac = Join-Path $global:TempAudioDir ([guid]::NewGuid().ToString('N') + '.flac')
         try {
             [void][System.IO.Directory]::CreateDirectory($global:TempAudioDir)
@@ -6984,11 +7535,31 @@ function Play-Current {
         }
     }
 
-    if ($ext -eq '.ogg' -or $ext -eq '.aiff' -or $ext -eq '.aif' -or $ext -eq '.aifc') {
+    if (($ext -eq '.ogg' -or $ext -eq '.oga') -and [DirectPcmAudioEngine]::IsOggPcm($file)) {
+        try {
+            [DirectPcmAudioEngine]::OpenOggPcm($file)
+            $global:Alias = 'DirectPCM'
+            $global:Paused = $false
+            $global:AudioHasPlayed = $true
+            $global:PlayStartedAt = [DateTime]::UtcNow
+            $global:ArrowSteps = 0
+            Update-KeyBuffer
+            $global:SeekEnabled = $true
+            Set-PlayerVolume $global:Volume $true
+        }
+        catch {
+            [DirectPcmAudioEngine]::Close()
+            Write-Host "  Could not decode OggPCM: $($_.Exception.Message)" -ForegroundColor Red
+        }
+        return
+    }
+
+
+    if ($ext -eq '.ogg' -or $ext -eq '.oga' -or $ext -eq '.aiff' -or $ext -eq '.aif' -or $ext -eq '.aifc') {
         # Ogg FLAC must be handled before the generic Ogg Vorbis/Opus path.
         # The previous routing sent it to the Vorbis decoder and then tried the
         # original Ogg file in MFPlay, bypassing the reconstructed FLAC stream.
-        if ($ext -eq '.ogg' -and [OggFlacRemuxer]::IsOggFlac($file)) {
+        if (($ext -eq '.ogg' -or $ext -eq '.oga') -and [OggFlacRemuxer]::IsOggFlac($file)) {
             $flacPath = Get-PlayablePath $file
             if ($flacPath -eq $file) {
                 Write-Host "  Could not prepare Ogg FLAC for playback." -ForegroundColor Red
@@ -7015,10 +7586,10 @@ function Play-Current {
             return
         }
         try {
-            if ($ext -eq '.ogg' -and [DirectPcmAudioEngine]::IsOggOpus($file)) {
+            if (($ext -eq '.ogg' -or $ext -eq '.oga') -and [DirectPcmAudioEngine]::IsOggOpus($file)) {
                 # Opus stored in an .ogg container
                 [DirectPcmAudioEngine]::OpenOpus($file)
-            } elseif ($ext -eq '.ogg') {
+            } elseif ($ext -eq '.ogg' -or $ext -eq '.oga') {
                 #Write-Host "  Decoding OGG Vorbis directly to memory..." -ForegroundColor DarkCyan
                 [DirectPcmAudioEngine]::Open($file)
             } else {
@@ -7051,7 +7622,7 @@ function Play-Current {
             catch {
                 $global:Alias = $null
                 Write-Host "  Could not decode/play $ext`: $($_.Exception.Message)" -ForegroundColor Red
-                if ($ext -eq '.ogg') { Show-CodecHint 'a supported OGG Vorbis file' }
+                if ($ext -eq '.ogg' -or $ext -eq '.oga') { Show-CodecHint 'a supported Ogg audio stream' }
             }
         }
         return
@@ -7650,7 +8221,7 @@ try {
         Write-Host "====================================" -ForegroundColor DarkCyan
         Write-Host "   WINDOWS PS1 MEDIA PLAYER CLI" -ForegroundColor Cyan
         Write-Host "====================================" -ForegroundColor DarkCyan
-        Write-Host "  1. Audio  (MP3 / WAV / FLAC / M4A / M4B / AAC / WMA / OGG / OPUS / AIFF / AIF / AIFC / ALAC / CAF)"
+        Write-Host "  1. Audio  (MP3 / WAV / FLAC / M4A / M4B / AAC / WMA / OGG / OGA / OGG PCM / OPUS / AIFF / AIF / AIFC / ALAC / CAF)"
         Write-Host "  2. Video  (GUI window; also opens any audio file)"
         Write-Host "  0. Exit"
         Write-Host ""
