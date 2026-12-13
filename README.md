@@ -109,4 +109,4 @@ ChatGPT & Claude
 
 * 12-12-2026 [FEAT]: Playback support has been added for OGA and OggPCM files, along with multichannel playback for OGG Vorbis and OggPCM, including surround sound and Ambisonics support.
 
-* 13-12-2026 [FEAT]: Video playback now uses the Media Foundation Media Engine in place of MFPlay, and the bottom control panel is hidden in fullscreen mode.
+* 13-12-2026 [FEAT]: Video playback now uses the Media Foundation Media Engine in place of MFPlay, and the bottom control panel is hidden in fullscreen mode. Also, WebM files are now recognized and played in the video window.
