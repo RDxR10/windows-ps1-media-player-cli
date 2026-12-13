@@ -19,7 +19,7 @@ $MediaDir = $PSScriptRoot
 if ([string]::IsNullOrWhiteSpace($MediaDir)) { $MediaDir = (Get-Location).Path }
 
 $AudioExt = @('.mp3', '.wav', '.flac', '.m4a', '.m4b', '.aac', '.wma', '.ogg', '.oga', '.opus', '.aiff', '.aif', '.aifc', '.alac', '.caf')
-$VideoExt = @('.mp4', '.mkv', '.avi', '.mov', '.wmv', '.m4v')
+$VideoExt = @('.mp4', '.mkv', '.avi', '.mov', '.wmv', '.m4v', '.webm')
 $AllExt   = $AudioExt + $VideoExt
 
 $global:CodecHintShown = $false
