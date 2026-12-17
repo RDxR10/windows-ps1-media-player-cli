@@ -3038,15 +3038,158 @@ T 'Opus downmix gains: the three-argument overload ignores the configurable fiel
     finally { $fi.SetValue($null, $old) }
 }
 
+# ---- FLAC sanitizer -------------------------
+# These tests exercise FLAC preparation directly and do not require MFPlay.
+$tmp = Join-Path ([System.IO.Path]::GetTempPath()) ('flac_sanitizer_' + [guid]::NewGuid().ToString('N'))
+[void][System.IO.Directory]::CreateDirectory($tmp)
+
+function Write-FlacTestU24([System.IO.BinaryWriter]$Writer, [int]$Value) {
+    $Writer.Write([byte](($Value -shr 16) -band 255))
+    $Writer.Write([byte](($Value -shr 8) -band 255))
+    $Writer.Write([byte]($Value -band 255))
+}
+function New-FlacTestStreamInfo(
+    [int]$SampleRate = 44100,
+    [int]$Channels = 2,
+    [int]$Bits = 16,
+    [UInt64]$Samples = 5000,
+    [int]$MinBlock = 4096,
+    [int]$MaxBlock = 4096
+) {
+    $b = New-Object byte[] 34
+
+    $b[0] = [byte](($MinBlock -shr 8) -band 255)
+    $b[1] = [byte]($MinBlock -band 255)
+    $b[2] = [byte](($MaxBlock -shr 8) -band 255)
+    $b[3] = [byte]($MaxBlock -band 255)
+
+    $packed = ([UInt64]$SampleRate -shl 44) -bor
+              ([UInt64]($Channels - 1) -shl 41) -bor
+              ([UInt64]($Bits - 1) -shl 36) -bor
+              $Samples
+
+    for ($i = 17; $i -ge 10; $i--) {
+        $b[$i] = [byte]($packed -band 255)
+        $packed = $packed -shr 8
+    }
+
+    return ,$b
+}
+function New-FlacTestSeekEntry([UInt64]$Sample, [UInt64]$Offset, [UInt16]$FrameSamples = 256) {
+    $b = New-Object byte[] 18
+    for ($i = 7; $i -ge 0; $i--) { $b[$i] = [byte]($Sample -band 255); $Sample = $Sample -shr 8 }
+    for ($i = 15; $i -ge 8; $i--) { $b[$i] = [byte]($Offset -band 255); $Offset = $Offset -shr 8 }
+    $b[16] = [byte](($FrameSamples -shr 8) -band 255); $b[17] = [byte]($FrameSamples -band 255)
+    return ,$b
+}
+function New-FlacTestFixture([string]$Path, [object[]]$Blocks, [byte[]]$Audio, [byte[]]$StreamInfo = $null, [byte[]]$Trailing = $null) {
+    if (-not $StreamInfo) { $StreamInfo = New-FlacTestStreamInfo }
+    $fs = [System.IO.File]::Open($Path, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+    try {
+        $w = New-Object System.IO.BinaryWriter($fs)
+        $w.Write([byte[]](0x66,0x4C,0x61,0x43))
+        $all = @(@{ Type = 0; Data = $StreamInfo }) + @($Blocks)
+        for ($i = 0; $i -lt $all.Count; $i++) {
+            $block = $all[$i]
+            $last = ($i -eq ($all.Count - 1))
+            $typeByte = [byte]($block.Type -bor $(if ($last) { 0x80 } else { 0 }))
+            $w.Write($typeByte)
+            Write-FlacTestU24 $w $block.Data.Length
+            $w.Write([byte[]]$block.Data)
+        }
+        if ($Audio) { $w.Write([byte[]]$Audio) }
+        if ($Trailing) { $w.Write([byte[]]$Trailing) }
+        $w.Flush()
+    }
+    finally { $fs.Dispose() }
+}
+function Get-FlacTestOutputMetadata([string]$Path) {
+    $fs = [System.IO.File]::OpenRead($Path)
+    try {
+        $r = New-Object System.IO.BinaryReader($fs)
+        [void]$r.ReadBytes(4)
+        $items = @()
+        $last = $false
+        while (-not $last) {
+            $h = $r.ReadBytes(4)
+            if ($h.Length -ne 4) { throw 'Output metadata header truncated' }
+            $last = (($h[0] -band 0x80) -ne 0)
+            $type = $h[0] -band 0x7F
+            $length = ([int]$h[1] -shl 16) -bor ([int]$h[2] -shl 8) -bor [int]$h[3]
+            $data = $r.ReadBytes($length)
+            if ($data.Length -ne $length) { throw 'Output metadata payload truncated' }
+            $items += ,@{ Type = $type; Data = $data; Last = $last }
+        }
+        return ,@{ Blocks = $items; Audio = $r.ReadBytes([int]($fs.Length - $fs.Position)) }
+    }
+    finally { $fs.Dispose() }
+}
+
+$frame = [byte[]](0xFF,0xF8,0xC0,0x18,0x00,0x0F,0xFF,0x22,0x33,0xBE,0xEF)
+$empty = [byte[]]@()
+
+# $converterOk/$converterError only exist in the parent process; this block runs in the child,
+# where the whole embedded C# was already compiled, so just probe for the class.
+$flacSanitizerOk = ($null -ne ([System.Management.Automation.PSTypeName]'FlacMetadataSanitizer').Type)
+T 'FLAC sanitizer: embedded C# class is available' {
+    Need $flacSanitizerOk 'FlacMetadataSanitizer was not found in the embedded C# of the target script (is the sanitizer present in play_flac_metadata_sanitized.ps1?)'
+}
+
+if ($flacSanitizerOk) {
+T 'Known optional metadata is stripped and frame bytes are unchanged' {
+    $in = Join-Path $tmp 'optional.flac'; $out = Join-Path $tmp 'optional-out.flac'
+    $blocks = @(
+        @{ Type = 1; Data = [byte[]](1,2,3,4) },
+        @{ Type = 2; Data = [byte[]](1,2,3,4,5) },
+        @{ Type = 4; Data = [byte[]](0,0,0,0,255) },
+        @{ Type = 5; Data = [byte[]](1,2,3) },
+        @{ Type = 6; Data = [byte[]](1,2,3,4,5,6) },
+        @{ Type = 4; Data = [byte[]](9,8,7) },
+        @{ Type = 6; Data = [byte[]](6,5,4) }
+    )
+    New-FlacTestFixture $in $blocks $frame
+    $err = [FlacMetadataSanitizer]::Prepare($in, $out)
+    Need (-not $err) "$err"
+    $result = Get-FlacTestOutputMetadata $out
+    Need ($result.Blocks.Count -eq 1 -and $result.Blocks[0].Type -eq 0 -and $result.Blocks[0].Last) 'optional blocks were not removed or STREAMINFO last flag is wrong'
+    Need ([Convert]::ToBase64String($result.Audio) -eq [Convert]::ToBase64String($frame)) 'audio/frame CRC bytes changed'
+}
+
+T 'Unknown and reserved metadata types are preserved' {
+    $in = Join-Path $tmp 'unknown.flac'; $out = Join-Path $tmp 'unknown-out.flac'
+    $blocks = @(@{ Type = 7; Data = [byte[]](9,8,7) }, @{ Type = 126; Data = [byte[]](6,5) })
+    New-FlacTestFixture $in $blocks $frame
+    $err = [FlacMetadataSanitizer]::Prepare($in, $out); Need (-not $err) "$err"
+    $result = Get-FlacTestOutputMetadata $out
+    Need ($result.Blocks.Count -eq 3) 'unknown blocks were dropped'
+    Need ($result.Blocks[1].Type -eq 7 -and $result.Blocks[2].Type -eq 126 -and $result.Blocks[2].Last) 'unknown block order or last flag is wrong'
+}
+
+T 'Multiple SEEKTABLE blocks are retained with invalid entries filtered' {
+    $in = Join-Path $tmp 'seek.flac'; $out = Join-Path $tmp 'seek-out.flac'
+    $seek1 = [byte[]]((New-FlacTestSeekEntry 0 0) + (New-FlacTestSeekEntry ([UInt64]::MaxValue) 0) + (New-FlacTestSeekEntry 50 100) + (New-FlacTestSeekEntry 80 999))
+    $seek2 = [byte[]](New-FlacTestSeekEntry 75 200)
+    $blocks = @(@{ Type = 3; Data = $seek1 }, @{ Type = 3; Data = $seek2 })
+    $audio = New-Object byte[] 512; [Array]::Copy($frame, $audio, $frame.Length)
+    New-FlacTestFixture $in $blocks $audio
+    $err = [FlacMetadataSanitizer]::Prepare($in, $out); Need (-not $err) "$err"
+    $result = Get-FlacTestOutputMetadata $out
+    Need ($result.Blocks.Count -eq 3) 'multiple seek tables were not retained'
+    Need ($result.Blocks[1].Data.Length -eq 36) 'placeholder or out-of-range SEEKTABLE entry was not removed'
+    Need ($result.Blocks[2].Data.Length -eq 18) 'second SEEKTABLE block was not retained'
+}
+} else {
+    Report 'SKIP' 'FLAC sanitizer: first three metadata fixtures' 'sanitizer C# did not compile'
+}
+
 # ---- Integration: real MFPlay -----------------------------------------------
 if (-not $Integration) {
     Report 'SKIP' 'Real MFPlay playback (audio engine)' 'run this suite with -Integration on Windows'
     Report 'SKIP' 'Video window smoke test (GUI)' 'run this suite with -Integration on Windows'
+    try { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue } catch { }
     exit 0
 }
 
-$tmp = Join-Path ([System.IO.Path]::GetTempPath()) ('mfplay_it_' + [guid]::NewGuid().ToString('N'))
-[void][System.IO.Directory]::CreateDirectory($tmp)
 
 # Offline media fixtures are embedded as Base64 so this remains a single file.
 $fixtureRoot = Join-Path $tmp 'fixtures'
@@ -4014,6 +4157,171 @@ try {
         finally { [DirectPcmAudioEngine]::Close() }
         Need $thrown 'decoder accepted a data packet ending with an incomplete PCM frame'
     }
+
+# ------------------------------------------------------------------------------
+# Native FLAC metadata sanitizer fixtures and tests
+# ------------------------------------------------------------------------------
+	
+
+
+
+if ($flacSanitizerOk) {
+	$cases = @(
+		# Block-size codes
+		@{ N='block code 1 (192)';       Frame=[byte[]](0xFF,0xF8,0x10,0x18,0x00,0xA5,1,2);             Si={ New-FlacTestStreamInfo -MinBlock 192 -MaxBlock 192 } },
+		@{ N='block code 2 (576)';       Frame=[byte[]](0xFF,0xF8,0x20,0x18,0x00,0xA5,1,2);             Si={ New-FlacTestStreamInfo -MinBlock 576 -MaxBlock 576 } },
+		@{ N='block code 3 (1152)';      Frame=[byte[]](0xFF,0xF8,0x30,0x18,0x00,0xA5,1,2);             Si={ New-FlacTestStreamInfo -MinBlock 1152 -MaxBlock 1152 } },
+		@{ N='block code 4 (2304)';      Frame=[byte[]](0xFF,0xF8,0x40,0x18,0x00,0xA5,1,2);             Si={ New-FlacTestStreamInfo -MinBlock 2304 -MaxBlock 2304 } },
+		@{ N='block code 5 (4608)';      Frame=[byte[]](0xFF,0xF8,0x50,0x18,0x00,0xA5,1,2);             Si={ New-FlacTestStreamInfo -MinBlock 4608 -MaxBlock 4608 } },
+		@{ N='block code 6 (256)';       Frame=[byte[]](0xFF,0xF8,0x60,0x18,0x00,0xFF,0xA5,1,2);        Si={ New-FlacTestStreamInfo -MinBlock 256 -MaxBlock 256 } },
+		@{ N='block code 7 (256)';       Frame=[byte[]](0xFF,0xF8,0x70,0x18,0x00,0x00,0xFF,0xA5,1,2);   Si={ New-FlacTestStreamInfo -MinBlock 256 -MaxBlock 256 } },
+		@{ N='block code 8 (256)';       Frame=[byte[]](0xFF,0xF8,0x80,0x18,0x00,0xA5,1,2);             Si={ New-FlacTestStreamInfo -MinBlock 256 -MaxBlock 256 } },
+		@{ N='block code 9 (512)';       Frame=[byte[]](0xFF,0xF8,0x90,0x18,0x00,0xA5,1,2);             Si={ New-FlacTestStreamInfo -MinBlock 512 -MaxBlock 512 } },
+		@{ N='block code 10 (1024)';     Frame=[byte[]](0xFF,0xF8,0xA0,0x18,0x00,0xA5,1,2);             Si={ New-FlacTestStreamInfo -MinBlock 1024 -MaxBlock 1024 } },
+		@{ N='block code 11 (2048)';     Frame=[byte[]](0xFF,0xF8,0xB0,0x18,0x00,0xA5,1,2);             Si={ New-FlacTestStreamInfo -MinBlock 2048 -MaxBlock 2048 } },
+		@{ N='block code 12 (4096)';     Frame=[byte[]](0xFF,0xF8,0xC0,0x18,0x00,0xA5,1,2);             Si={ New-FlacTestStreamInfo -MinBlock 4096 -MaxBlock 4096 } },
+		@{ N='block code 13 (8192)';     Frame=[byte[]](0xFF,0xF8,0xD0,0x18,0x00,0xA5,1,2);             Si={ New-FlacTestStreamInfo -MinBlock 8192 -MaxBlock 8192 } },
+		@{ N='block code 14 (16384)';    Frame=[byte[]](0xFF,0xF8,0xE0,0x18,0x00,0xA5,1,2);             Si={ New-FlacTestStreamInfo -MinBlock 16384 -MaxBlock 16384 } },
+		@{ N='block code 15 (32768)';    Frame=[byte[]](0xFF,0xF8,0xF0,0x18,0x00,0xA5,1,2);             Si={ New-FlacTestStreamInfo -MinBlock 32768 -MaxBlock 32768 } },
+
+		# Sample-rate codes
+		@{ N='rate code 0 (STREAMINFO)'; Frame=[byte[]](0xFF,0xF8,0xC0,0x18,0x00,0xA5,1,2);             Si={ New-FlacTestStreamInfo -SampleRate 44100 } },
+		@{ N='rate code 1 (88200)';      Frame=[byte[]](0xFF,0xF8,0xC1,0x18,0x00,0xA5,1,2);             Si={ New-FlacTestStreamInfo -SampleRate 88200 } },
+		@{ N='rate code 2 (176400)';     Frame=[byte[]](0xFF,0xF8,0xC2,0x18,0x00,0xA5,1,2);             Si={ New-FlacTestStreamInfo -SampleRate 176400 } },
+		@{ N='rate code 3 (192000)';     Frame=[byte[]](0xFF,0xF8,0xC3,0x18,0x00,0xA5,1,2);             Si={ New-FlacTestStreamInfo -SampleRate 192000 } },
+		@{ N='rate code 4 (8000)';       Frame=[byte[]](0xFF,0xF8,0xC4,0x18,0x00,0xA5,1,2);             Si={ New-FlacTestStreamInfo -SampleRate 8000 } },
+		@{ N='rate code 5 (16000)';      Frame=[byte[]](0xFF,0xF8,0xC5,0x18,0x00,0xA5,1,2);             Si={ New-FlacTestStreamInfo -SampleRate 16000 } },
+		@{ N='rate code 6 (22050)';      Frame=[byte[]](0xFF,0xF8,0xC6,0x18,0x00,0xA5,1,2);             Si={ New-FlacTestStreamInfo -SampleRate 22050 } },
+		@{ N='rate code 7 (24000)';      Frame=[byte[]](0xFF,0xF8,0xC7,0x18,0x00,0xA5,1,2);             Si={ New-FlacTestStreamInfo -SampleRate 24000 } },
+		@{ N='rate code 8 (32000)';      Frame=[byte[]](0xFF,0xF8,0xC8,0x18,0x00,0xA5,1,2);             Si={ New-FlacTestStreamInfo -SampleRate 32000 } },
+		@{ N='rate code 9 (44100)';      Frame=[byte[]](0xFF,0xF8,0xC9,0x18,0x00,0xA5,1,2);             Si={ New-FlacTestStreamInfo -SampleRate 44100 } },
+		@{ N='rate code 10 (48000)';     Frame=[byte[]](0xFF,0xF8,0xCA,0x18,0x00,0xA5,1,2);             Si={ New-FlacTestStreamInfo -SampleRate 48000 } },
+		@{ N='rate code 11 (96000)';     Frame=[byte[]](0xFF,0xF8,0xCB,0x18,0x00,0xA5,1,2);             Si={ New-FlacTestStreamInfo -SampleRate 96000 } },
+		@{ N='rate code 12 (48000 kHz-unit)'; Frame=[byte[]](0xFF,0xF8,0xCC,0x18,0x00,48,0xA5,1,2);    Si={ New-FlacTestStreamInfo -SampleRate 48000 } },
+		@{ N='rate code 13 (11025 Hz)';  Frame=[byte[]](0xFF,0xF8,0xCD,0x18,0x00,0x2B,0x11,0xA5,1,2);   Si={ New-FlacTestStreamInfo -SampleRate 11025 } },
+		@{ N='rate code 14 (44100 x 10)';Frame=[byte[]](0xFF,0xF8,0xCE,0x18,0x00,0x11,0x3A,0xA5,1,2);   Si={ New-FlacTestStreamInfo -SampleRate 44100 } },
+
+		# Channel assignments
+		@{ N='independent mono';         Frame=[byte[]](0xFF,0xF8,0xC0,0x08,0x00,0xA5,1,2);             Si={ New-FlacTestStreamInfo -Channels 1 } },
+		@{ N='independent stereo';       Frame=[byte[]](0xFF,0xF8,0xC0,0x18,0x00,0xA5,1,2);             Si={ New-FlacTestStreamInfo -Channels 2 } },
+		@{ N='independent 3 channels';   Frame=[byte[]](0xFF,0xF8,0xC0,0x28,0x00,0xA5,1,2);             Si={ New-FlacTestStreamInfo -Channels 3 } },
+		@{ N='independent 4 channels';   Frame=[byte[]](0xFF,0xF8,0xC0,0x38,0x00,0xA5,1,2);             Si={ New-FlacTestStreamInfo -Channels 4 } },
+		@{ N='independent 5 channels';   Frame=[byte[]](0xFF,0xF8,0xC0,0x48,0x00,0xA5,1,2);             Si={ New-FlacTestStreamInfo -Channels 5 } },
+		@{ N='independent 6 channels';   Frame=[byte[]](0xFF,0xF8,0xC0,0x58,0x00,0xA5,1,2);             Si={ New-FlacTestStreamInfo -Channels 6 } },
+		@{ N='independent 7 channels';   Frame=[byte[]](0xFF,0xF8,0xC0,0x68,0x00,0xA5,1,2);             Si={ New-FlacTestStreamInfo -Channels 7 } },
+		@{ N='independent 8 channels';   Frame=[byte[]](0xFF,0xF8,0xC0,0x78,0x00,0xA5,1,2);             Si={ New-FlacTestStreamInfo -Channels 8 } },
+		@{ N='left-side stereo';         Frame=[byte[]](0xFF,0xF8,0xC0,0x88,0x00,0xA5,1,2);             Si={ New-FlacTestStreamInfo -Channels 2 } },
+		@{ N='right-side stereo';        Frame=[byte[]](0xFF,0xF8,0xC0,0x98,0x00,0xA5,1,2);             Si={ New-FlacTestStreamInfo -Channels 2 } },
+		@{ N='mid-side stereo';          Frame=[byte[]](0xFF,0xF8,0xC0,0xA8,0x00,0xA5,1,2);             Si={ New-FlacTestStreamInfo -Channels 2 } },
+
+		# Sample-size codes
+		@{ N='sample size from STREAMINFO (32-bit)'; Frame=[byte[]](0xFF,0xF8,0xC0,0x10,0x00,0xA5,1,2); Si={ New-FlacTestStreamInfo -Bits 32 } },
+		@{ N='sample size 8-bit';        Frame=[byte[]](0xFF,0xF8,0xC0,0x12,0x00,0xA5,1,2);             Si={ New-FlacTestStreamInfo -Bits 8 } },
+		@{ N='sample size 12-bit';       Frame=[byte[]](0xFF,0xF8,0xC0,0x14,0x00,0xA5,1,2);             Si={ New-FlacTestStreamInfo -Bits 12 } },
+		@{ N='sample size 16-bit';       Frame=[byte[]](0xFF,0xF8,0xC0,0x18,0x00,0xA5,1,2);             Si={ New-FlacTestStreamInfo -Bits 16 } },
+		@{ N='sample size 20-bit';       Frame=[byte[]](0xFF,0xF8,0xC0,0x1A,0x00,0xA5,1,2);             Si={ New-FlacTestStreamInfo -Bits 20 } },
+		@{ N='sample size 24-bit';       Frame=[byte[]](0xFF,0xF8,0xC0,0x1C,0x00,0xA5,1,2);             Si={ New-FlacTestStreamInfo -Bits 24 } },
+
+		# UTF-8 frame/sample number
+		@{ N='1-byte UTF-8 number';      Frame=[byte[]](0xFF,0xF8,0xC0,0x18,0x00,0xA5,1,2);             Si={ New-FlacTestStreamInfo } },
+		@{ N='2-byte UTF-8 number';      Frame=[byte[]](0xFF,0xF8,0xC0,0x18,0xC2,0x80,0xA5,1,2);        Si={ New-FlacTestStreamInfo } }
+	)
+
+T 'Malformed Vorbis comments are discarded safely' {
+    $in = Join-Path $tmp 'bad-comment.flac'; $out = Join-Path $tmp 'bad-comment-out.flac'
+    New-FlacTestFixture $in @(@{ Type = 4; Data = [byte[]](255,255,255,255,255) }) $frame
+    $err = [FlacMetadataSanitizer]::Prepare($in, $out); Need (-not $err) "$err"
+    $result = Get-FlacTestOutputMetadata $out
+    Need ($result.Blocks.Count -eq 1) 'malformed Vorbis comment was not stripped'
+}
+
+T 'Maximum-size optional metadata blocks are skipped without payload allocation' {
+    foreach ($type in @(1,2,3,4,6)) {
+        $in = Join-Path $tmp ("large-type-$type.flac")
+        $out = Join-Path $tmp ("large-type-$type-out.flac")
+        $fs = [System.IO.File]::Open($in, 'Create', 'Write', 'None')
+        try {
+            $w = New-Object System.IO.BinaryWriter($fs)
+            $w.Write([byte[]](0x66,0x4C,0x61,0x43))
+            $si = New-FlacTestStreamInfo; $w.Write([byte]0); Write-FlacTestU24 $w 34; $w.Write($si)
+            $length = if ($type -eq 3) { 16777206 } else { 16777215 }
+            $w.Write([byte]($type -bor 0x80)); Write-FlacTestU24 $w $length
+            $fs.SetLength($fs.Position + $length)
+            $fs.Position = $fs.Length; $w.Write($frame); $w.Flush()
+        } finally { $fs.Dispose() }
+        $err = [FlacMetadataSanitizer]::Prepare($in, $out); Need (-not $err) "type ${type}: $err"
+        $result = Get-FlacTestOutputMetadata $out
+        Need ($result.Blocks.Count -eq 1) "type $type metadata was not removed"
+        Need ([Convert]::ToBase64String($result.Audio) -eq [Convert]::ToBase64String($frame)) "type $type audio bytes changed"
+    }
+}
+
+T 'Invalid STREAMINFO parameters are rejected' {
+    $in = Join-Path $tmp 'bad-streaminfo.flac'; $out = Join-Path $tmp 'bad-streaminfo-out.flac'
+    $si = New-FlacTestStreamInfo -SampleRate 0
+    New-FlacTestFixture -Path $in -Blocks @() -Audio $frame -StreamInfo $si
+    $err = [FlacMetadataSanitizer]::Prepare($in, $out)
+    Need ($err -like '*STREAMINFO*') "unexpected result: $err"
+}
+
+T 'Duplicate STREAMINFO is rejected' {
+    $in = Join-Path $tmp 'duplicate-streaminfo.flac'; $out = Join-Path $tmp 'duplicate-streaminfo-out.flac'
+    New-FlacTestFixture $in @(@{ Type = 0; Data = (New-FlacTestStreamInfo) }) $frame
+    $err = [FlacMetadataSanitizer]::Prepare($in, $out)
+    Need ($err -like '*more than one STREAMINFO*') "unexpected result: $err"
+}
+
+T 'Forbidden metadata type 127 is rejected' {
+    $in = Join-Path $tmp 'reserved-127.flac'; $out = Join-Path $tmp 'reserved-127-out.flac'
+    New-FlacTestFixture $in @(@{ Type = 127; Data = $empty }) $frame
+    $err = [FlacMetadataSanitizer]::Prepare($in, $out)
+    Need ($err -like '*type 127*') "unexpected result: $err"
+}
+
+T 'Truncated metadata is rejected' {
+    $in = Join-Path $tmp 'truncated.flac'; $out = Join-Path $tmp 'truncated-out.flac'
+    $fs = [System.IO.File]::Open($in, 'Create', 'Write', 'None')
+    try { $w = New-Object System.IO.BinaryWriter($fs); $w.Write([byte[]](0x66,0x4C,0x61,0x43)); $w.Write([byte]0); Write-FlacTestU24 $w 34; $w.Write((New-FlacTestStreamInfo)); $w.Write([byte]0x81); Write-FlacTestU24 $w 100; $w.Write([byte[]](1,2,3)) }
+    finally { $fs.Dispose() }
+    $err = [FlacMetadataSanitizer]::Prepare($in, $out)
+    Need ($err -like '*metadata block exceeds*') "unexpected result: $err"
+}
+
+T 'Invalid first frame headers are rejected' {
+    $in = Join-Path $tmp 'bad-frame-header.flac'; $out = Join-Path $tmp 'bad-frame-header-out.flac'
+    $badFrame = [byte[]](0,0,0,0,0,0,0,0)
+    New-FlacTestFixture -Path $in -Blocks @() -Audio $badFrame
+    $err = [FlacMetadataSanitizer]::Prepare($in, $out)
+    Need ($err -like '*frame header is invalid*') "unexpected result: $err"
+}
+
+T 'Metadata-only FLAC is rejected' {
+    $in = Join-Path $tmp 'metadata-only.flac'; $out = Join-Path $tmp 'metadata-only-out.flac'
+    New-FlacTestFixture -Path $in -Blocks @() -Audio $empty
+    $err = [FlacMetadataSanitizer]::Prepare($in, $out)
+    Need ($err -like '*no audio frames*') "unexpected result: $err"
+}
+
+T 'Trailing ID3v2.4 footer tag is removed while preserving audio' {
+    $in = Join-Path $tmp 'id3v2-footer.flac'; $out = Join-Path $tmp 'id3v2-footer-out.flac'
+    $tag = [byte[]](@(0x49,0x44,0x33,4,0,0x10,0,0,0,12) + @(0x54,0x49,0x54,0x32,0,0,0,2,0,0,0,0x78) + @(0x33,0x44,0x49,4,0,0x10,0,0,0,12))
+    New-FlacTestFixture -Path $in -Blocks @() -Audio $frame -StreamInfo $null -Trailing $tag
+    $err = [FlacMetadataSanitizer]::Prepare($in, $out); Need (-not $err) "$err"
+    $result = Get-FlacTestOutputMetadata $out
+    Need ([Convert]::ToBase64String($result.Audio) -eq [Convert]::ToBase64String($frame)) 'trailing ID3v2.4 tag was copied or audio changed'
+}
+
+T 'Trailing ID3v1 is removed while preserving audio' {
+    $in = Join-Path $tmp 'id3v1.flac'; $out = Join-Path $tmp 'id3v1-out.flac'
+    $tag = New-Object byte[] 128; $tag[0]=0x54; $tag[1]=0x41; $tag[2]=0x47
+    New-FlacTestFixture -Path $in -Blocks @() -Audio $frame -StreamInfo $null -Trailing $tag
+    $err = [FlacMetadataSanitizer]::Prepare($in, $out); Need (-not $err) "$err"
+    $result = Get-FlacTestOutputMetadata $out
+    Need ([Convert]::ToBase64String($result.Audio) -eq [Convert]::ToBase64String($frame)) 'ID3v1 tag was copied or audio changed'
+}
+} else {
+    Report 'SKIP' 'FLAC sanitizer: metadata and frame validation fixtures' 'sanitizer C# did not compile'
+}
 
     $oggFlacFixture = Get-MediaFixture -Name 'audio_ogg_flac.ogg' -Base64 $audioFixtureBase64['ogg_flac']
     T 'Ogg FLAC: fixture is recognised by the Ogg FLAC probe' {
