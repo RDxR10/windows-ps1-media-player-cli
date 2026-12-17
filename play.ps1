@@ -4030,121 +4030,678 @@ internal class OggPacketReader
     }
 }
 
+
+// ---- Native FLAC metadata sanitizing ----
+// Validate native FLAC metadata, strip known optional blocks, preserve unknown blocks, and copy audio frames unchanged.
+public static class FlacMetadataSanitizer
+{
+    private const ulong PlaceholderSample = 0xFFFFFFFFFFFFFFFFUL;
+
+    private static bool ReadExact(Stream s, byte[] b, int count)
+    {
+        int p = 0;
+        while (p < count)
+        {
+            int n = s.Read(b, p, count - p);
+            if (n <= 0) return false;
+            p += n;
+        }
+        return true;
+    }
+	
+	private static bool IsApeSignature(byte[] b)
+	{
+		return b[0] == (byte)'A' && b[1] == (byte)'P' && b[2] == (byte)'E' && b[3] == (byte)'T' && b[4] == (byte)'A' && b[5] == (byte)'G' && b[6] == (byte)'E' && b[7] == (byte)'X';
+	}
+	
+	private static long Le32(byte[] b, int p)
+	{
+		return (long)b[p] | ((long)b[p + 1] << 8) | ((long)b[p + 2] << 16) | ((long)b[p + 3] << 24); 
+	}
+
+    private static int Read24(byte[] b, int p)
+    {
+        return (b[p] << 16) | (b[p + 1] << 8) | b[p + 2];
+    }
+
+    private static void Write24(Stream s, int value)
+    {
+        s.WriteByte((byte)((value >> 16) & 255));
+        s.WriteByte((byte)((value >> 8) & 255));
+        s.WriteByte((byte)(value & 255));
+    }
+
+    private static bool ValidateStreamInfo(byte[] b, out int sampleRate, out int channels,
+        out int bitsPerSample, out ulong totalSamples)
+    {
+        int minBlock = (b[0] << 8) | b[1];
+        int maxBlock = (b[2] << 8) | b[3];
+        int minFrame = (b[4] << 16) | (b[5] << 8) | b[6];
+        int maxFrame = (b[7] << 16) | (b[8] << 8) | b[9];
+        ulong packed = 0;
+        for (int i = 10; i < 18; i++) packed = (packed << 8) | b[i];
+        sampleRate = (int)((packed >> 44) & 0xFFFFF);
+        channels = (int)((packed >> 41) & 7) + 1;
+        bitsPerSample = (int)((packed >> 36) & 31) + 1;
+        totalSamples = packed & 0xFFFFFFFFFUL;
+
+        if (minBlock < 16 || maxBlock < minBlock) return false;
+        if (minFrame != 0 && maxFrame != 0 && maxFrame < minFrame) return false;
+        if (sampleRate < 1 || sampleRate > 1048575) return false;
+        if (channels < 1 || channels > 8) return false;
+        if (bitsPerSample < 4 || bitsPerSample > 32) return false;
+        return true;
+    }
+
+    private static bool ReadUtf8Number(Stream s, bool variableBlockSize)
+    {
+        int first = s.ReadByte();
+        if (first < 0) return false;
+        if ((first & 0x80) == 0) return true;
+
+        int count;
+        ulong value;
+        ulong minimum;
+        if ((first & 0xE0) == 0xC0) { count = 1; value = (ulong)(first & 0x1F); minimum = 0x80UL; }
+        else if ((first & 0xF0) == 0xE0) { count = 2; value = (ulong)(first & 0x0F); minimum = 0x800UL; }
+        else if ((first & 0xF8) == 0xF0) { count = 3; value = (ulong)(first & 0x07); minimum = 0x10000UL; }
+        else if ((first & 0xFC) == 0xF8) { count = 4; value = (ulong)(first & 0x03); minimum = 0x200000UL; }
+        else if ((first & 0xFE) == 0xFC) { count = 5; value = (ulong)(first & 0x01); minimum = 0x4000000UL; }
+        else if (first == 0xFE) { count = 6; value = 0; minimum = 0x80000000UL; }
+        else return false;
+
+        for (int i = 0; i < count; i++)
+        {
+            int c = s.ReadByte();
+            if (c < 0 || (c & 0xC0) != 0x80) return false;
+            value = (value << 6) | (byte)(c & 0x3F);
+        }
+        if (value < minimum || value > 0xFFFFFFFFFUL) return false;
+        if (!variableBlockSize && value > 0x7FFFFFFFUL) return false;
+        return true;
+    }
+
+    // Validate the first frame header only. The CRC byte is consumed but deliberately not checked.
+    private static bool ValidateFirstFrame(Stream s, int sampleRate, int channels, int bitsPerSample, int minBlock, int maxBlock)
+    {
+        int a = s.ReadByte(), b = s.ReadByte(), c = s.ReadByte(), d = s.ReadByte();
+        if (a < 0 || b < 0 || c < 0 || d < 0) return false;
+        if (a != 0xFF || (b & 0xFC) != 0xF8 || (b & 0x02) != 0) return false;
+        if ((d & 1) != 0) return false;
+
+        int blockCode = (c >> 4) & 15;
+        int rateCode = c & 15;
+        int channelAssignment = (d >> 4) & 15;
+        int sampleSizeCode = (d >> 1) & 7;
+        if (blockCode == 0 || rateCode == 15 || channelAssignment > 10) return false;
+        if (sampleSizeCode == 3) return false;
+		if (!ReadUtf8Number(s, (b & 1) != 0)) return false;
+        int blockSize;
+        if (blockCode == 1) blockSize = 192;
+        else if (blockCode >= 2 && blockCode <= 5) blockSize = 576 << (blockCode - 2);
+		else if (blockCode == 6) { int x = s.ReadByte(); if (x < 0) return false; blockSize = x + 1; }
+		else if (blockCode == 7) { int x = s.ReadByte(), y = s.ReadByte(); if (x < 0 || y < 0) return false; blockSize = ((x << 8) | y) + 1; }
+		else blockSize = 256 << (blockCode - 8);
+		
+        
+        int frameRate = sampleRate;
+        switch (rateCode)
+        {
+            case 0: break;
+            case 1: frameRate = 88200; break;
+            case 2: frameRate = 176400; break;
+            case 3: frameRate = 192000; break;
+            case 4: frameRate = 8000; break;
+            case 5: frameRate = 16000; break;
+            case 6: frameRate = 22050; break;
+            case 7: frameRate = 24000; break;
+            case 8: frameRate = 32000; break;
+            case 9: frameRate = 44100; break;
+            case 10: frameRate = 48000; break;
+            case 11: frameRate = 96000; break;
+            case 12: frameRate = s.ReadByte() * 1000; break;
+            case 13:
+                { int x = s.ReadByte(), y = s.ReadByte(); if (x < 0 || y < 0) return false; frameRate = (x << 8) | y; break; }
+            case 14:
+                { int x = s.ReadByte(), y = s.ReadByte(); if (x < 0 || y < 0) return false; frameRate = ((x << 8) | y) * 10; break; }
+        }
+        if (frameRate != sampleRate) return false;
+        if (blockSize < minBlock || blockSize > maxBlock) return false;
+		if (channelAssignment <= 7 && channelAssignment + 1 != channels) return false;
+		if (channelAssignment >= 8 && channels != 2) return false;
+        int frameBits = bitsPerSample;
+        switch (sampleSizeCode)
+        {
+            case 0: break;
+            case 1: frameBits = 8; break;
+            case 2: frameBits = 12; break;
+            case 4: frameBits = 16; break;
+            case 5: frameBits = 20; break;
+            case 6: frameBits = 24; break;
+			case 7: frameBits = 32; break;
+        }
+        if (frameBits != bitsPerSample) return false;
+
+        return s.ReadByte() >= 0;
+    }
+
+	private static long GetAudioEnd(FileStream input)
+	{
+		long originalPosition = input.Position;
+		long end = input.Length;
+
+		// ID3v1
+		if (end >= 128)
+		{
+			input.Position = end - 128;
+			byte[] tag = new byte[3];
+
+			if (ReadExact(input, tag, 3) &&
+				tag[0] == (byte)'T' &&
+				tag[1] == (byte)'A' &&
+				tag[2] == (byte)'G')
+			{
+				end -= 128;
+			}
+		}
+
+		// APEv2 footer (ID3v1 has already been stripped above).
+		if (end >= 32)
+		{
+			input.Position = end - 32;
+			byte[] f = new byte[32];
+
+			if (ReadExact(input, f, 32) && IsApeSignature(f))
+			{
+				long version = Le32(f, 8);
+				long size = Le32(f, 12);
+				long itemCount = Le32(f, 16);
+				long flags = Le32(f, 20);
+
+				bool hasHeader = (flags & 0x80000000L) != 0;
+				bool isHeader = (flags & 0x20000000L) != 0;
+
+				// Footer must not be marked as a header or as having no footer.
+				long expectedFooterFlags = hasHeader ? 0x80000000L : 0L;
+
+				long total = size + (hasHeader ? 32 : 0);
+
+				if (version == 2000 &&
+					!isHeader &&
+					(flags & 0xE0000000L) == expectedFooterFlags &&
+					size >= 32 &&
+					total <= end &&
+					itemCount <= (size - 32) / 9)
+				{
+					bool ok = true;
+
+					if (hasHeader)
+					{
+						byte[] h = new byte[32];
+						input.Position = end - total;
+
+						ok = ReadExact(input, h, 32) && IsApeSignature(h) && Le32(h, 8) == version && Le32(h, 12) == size && Le32(h, 16) == itemCount && (Le32(h, 20) & 0xE0000000L) == 0xA0000000L;
+					}
+
+					if (ok)
+						end -= total;
+				}
+			}
+		}
+
+		// ID3v2.4 footer
+		if (end >= 20)
+		{
+			input.Position = end - 10;
+			byte[] footer = new byte[10];
+
+			if (ReadExact(input, footer, 10) &&
+				footer[0] == (byte)'3' &&
+				footer[1] == (byte)'D' &&
+				footer[2] == (byte)'I' &&
+				footer[3] == 4 &&
+				(footer[5] & 0x10) != 0 &&
+				(footer[6] | footer[7] | footer[8] | footer[9]) < 128)
+			{
+				long body = ((long)footer[6] << 21) |
+							((long)footer[7] << 14) |
+							((long)footer[8] << 7) |
+							footer[9];
+
+				long total = body + 20;
+
+				if (total <= end)
+				{
+					long start = end - total;
+					input.Position = start;
+
+					byte[] header = new byte[10];
+
+					if (ReadExact(input, header, 10) &&
+						header[0] == (byte)'I' &&
+						header[1] == (byte)'D' &&
+						header[2] == (byte)'3' &&
+						header[3] == 4 &&
+						header[4] == footer[4] &&
+						header[5] == footer[5] &&
+						(header[5] & 0x10) != 0 &&
+						header[6] == footer[6] &&
+						header[7] == footer[7] &&
+						header[8] == footer[8] &&
+						header[9] == footer[9])
+					{
+						end = start;
+					}
+				}
+			}
+		}
+
+		input.Position = originalPosition;
+		return end;
+	}
+
+    private static void CopyBytes(Stream input, Stream output, long count)
+    {
+        byte[] buffer = new byte[65536];
+        while (count > 0)
+        {
+            int want = (int)Math.Min((long)buffer.Length, count);
+            int n = input.Read(buffer, 0, want);
+            if (n <= 0) throw new EndOfStreamException("FLAC metadata block is truncated");
+            output.Write(buffer, 0, n);
+            count -= n;
+        }
+    }
+
+    public static string Prepare(string inputPath, string outputPath)
+    {
+        try
+        {
+            using (FileStream input = new FileStream(inputPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+            using (FileStream output = new FileStream(outputPath, FileMode.Create, FileAccess.ReadWrite, FileShare.None))
+            {
+				byte[] id3 = new byte[10];
+				if (ReadExact(input, id3, 10) && id3[0] == (byte)'I' && id3[1] == (byte)'D' && id3[2] == (byte)'3' &&
+					id3[3] != 0xFF && id3[4] != 0xFF && ((id3[6] | id3[7] | id3[8] | id3[9]) & 0x80) == 0)
+				{
+					long tagSize = ((long)id3[6] << 21) | ((long)id3[7] << 14) | ((long)id3[8] << 7) | id3[9];
+					long skip = 10 + tagSize + (((id3[5] & 0x10) != 0) ? 10 : 0);
+					if (skip > input.Length) return "FLAC leading ID3v2 tag exceeds the file length";
+					input.Position = skip;
+				}
+				else input.Position = 0;
+                byte[] magic = new byte[4];
+                if (!ReadExact(input, magic, 4) || magic[0] != 0x66 || magic[1] != 0x4C || magic[2] != 0x61 || magic[3] != 0x43)
+                    return "Not a native FLAC stream";
+
+                byte[] firstHeader = new byte[4];
+                if (!ReadExact(input, firstHeader, 4)) return "FLAC metadata header is incomplete";
+                if ((firstHeader[0] & 0x7F) != 0 || Read24(firstHeader, 1) != 34)
+                    return "FLAC is missing a valid STREAMINFO block";
+                byte[] streamInfo = new byte[34];
+                if (!ReadExact(input, streamInfo, 34)) return "FLAC STREAMINFO block is incomplete";
+
+                int sampleRate, channels, bitsPerSample;
+                int minBlock = (streamInfo[0] << 8) | streamInfo[1];
+                int maxBlock = (streamInfo[2] << 8) | streamInfo[3];
+                ulong totalSamples;
+                if (!ValidateStreamInfo(streamInfo, out sampleRate, out channels, out bitsPerSample, out totalSamples))
+                    return "FLAC STREAMINFO contains invalid stream parameters";
+
+                long metadataStart = input.Position;
+                long audioEnd = GetAudioEnd(input);
+
+                // First pass: validate the complete metadata sequence before writing output.
+                bool last = (firstHeader[0] & 0x80) != 0;
+                int metadataBlocks = 1;
+                byte[] header = new byte[4];
+                while (!last)
+                {
+                    if (input.Position > audioEnd - 4 || !ReadExact(input, header, 4))
+                        return "FLAC metadata block header is incomplete";
+                    int type = header[0] & 0x7F;
+                    int length = Read24(header, 1);
+                    last = (header[0] & 0x80) != 0;
+                    metadataBlocks++;
+                    if (metadataBlocks > 65536) return "FLAC contains too many metadata blocks";
+                    if (type == 127) return "FLAC contains forbidden metadata block type 127";
+                    if (type == 0) return "FLAC contains more than one STREAMINFO block";
+                    if (length > audioEnd - input.Position) return "FLAC metadata block exceeds the file length";
+                    input.Position += length;
+                }
+
+                long audioStart = input.Position;
+                if (audioStart >= audioEnd) return "FLAC contains metadata but no audio frames";
+                input.Position = audioStart;
+                if (!ValidateFirstFrame(input, sampleRate, channels, bitsPerSample, minBlock, maxBlock))
+                    return "FLAC first audio frame header is invalid or incompatible with STREAMINFO";
+                long audioBytes = audioEnd - audioStart;
+
+                // Second pass: strip known optional blocks, filter seekpoints, and
+                // preserve unknown metadata without allocating their payloads.
+                input.Position = metadataStart;
+                output.Write(magic, 0, 4);
+                long streamInfoHeader = output.Position;
+                output.WriteByte(0); Write24(output, 34); output.Write(streamInfo, 0, 34);
+                long lastKeptHeader = streamInfoHeader;
+                last = (firstHeader[0] & 0x80) != 0;
+
+                while (!last)
+                {
+                    if (!ReadExact(input, header, 4)) return "FLAC metadata block header is incomplete";
+                    int type = header[0] & 0x7F;
+                    int length = Read24(header, 1);
+                    last = (header[0] & 0x80) != 0;
+
+                    // PADDING, APPLICATION, VORBIS_COMMENT, CUESHEET and PICTURE
+                    // do not affect decoding. Discard them, including malformed comments.
+                    if (type == 1 || type == 2 || type == 4 || type == 5 || type == 6)
+                    {
+                        input.Position += length;
+                        continue;
+                    }
+
+                    if (type == 3) // SEEKTABLE: retain valid, ordered entries only.
+                    {
+                        if ((length % 18) != 0) { input.Position += length; continue; }
+                        long blockHeader = output.Position;
+                        output.WriteByte((byte)type); Write24(output, 0);
+                        int kept = 0;
+                        ulong previousSample = 0;
+                        ulong previousOffset = 0;
+                        long entries = length / 18;
+                        byte[] entry = new byte[18];
+                        for (long i = 0; i < entries; i++)
+                        {
+                            if (!ReadExact(input, entry, 18)) return "FLAC SEEKTABLE is incomplete";
+                            ulong sample = 0, offset = 0;
+                            for (int j = 0; j < 8; j++) sample = (sample << 8) | entry[j];
+                            for (int j = 8; j < 16; j++) offset = (offset << 8) | entry[j];
+                            int frameSamples = (entry[16] << 8) | entry[17];
+                            bool valid = sample != PlaceholderSample && frameSamples > 0 &&
+                                (totalSamples == 0 || sample < totalSamples) && offset < (ulong)audioBytes &&
+                                (kept == 0 || (sample > previousSample && offset > previousOffset));
+                            if (valid)
+                            {
+                                output.Write(entry, 0, 18); kept++;
+                                previousSample = sample; previousOffset = offset;
+                            }
+                        }
+                        if (kept == 0)
+                        {
+                            output.SetLength(blockHeader);
+                            output.Position = blockHeader;
+                        }
+                        else
+                        {
+                            long after = output.Position;
+                            output.Position = blockHeader + 1;
+                            Write24(output, kept * 18);
+                            output.Position = after;
+                            lastKeptHeader = blockHeader;
+                        }
+                        continue;
+                    }
+
+                    // Types 7-126 are reserved for future metadata. Preserve them
+                    // byte-for-byte; type 127 was rejected during the validation pass.
+                    long unknownHeader = output.Position;
+                    output.WriteByte((byte)type); Write24(output, length);
+                    CopyBytes(input, output, length);
+                    lastKeptHeader = unknownHeader;
+                }
+
+                if (input.Position != audioStart) return "FLAC metadata layout changed during sanitization";
+
+                long resume = output.Position;
+                output.Position = lastKeptHeader;
+                int firstByte = output.ReadByte();
+                output.Position = lastKeptHeader;
+                output.WriteByte((byte)(firstByte | 0x80));
+                output.Position = resume;
+
+                input.Position = audioStart;
+                CopyBytes(input, output, audioBytes);
+            }
+            return null;
+        }
+        catch (Exception ex) { return "FLAC preparation failed: " + ex.Message; }
+    }
+}
+
 // ---- Ogg FLAC container remuxing ----
 // Ogg FLAC carries ordinary FLAC metadata and frames in Ogg packets. Rebuild
 // the native FLAC stream so the existing Media Foundation playback path can open it.
 public static class OggFlacRemuxer
 {
+    private static bool IsLegacyMapping(byte[] packet)
+    {
+        return packet != null &&
+            packet.Length == 4 &&
+            Encoding.ASCII.GetString(packet, 0, 4) == "fLaC";
+    }
+
+    private static bool IsOfficialMapping(byte[] packet)
+    {
+        return packet != null &&
+            packet.Length >= 51 &&
+            packet[0] == 0x7F &&
+            Encoding.ASCII.GetString(packet, 1, 4) == "FLAC" &&
+            packet[5] == 1 &&
+            packet[6] == 0 &&
+            Encoding.ASCII.GetString(packet, 9, 4) == "fLaC";
+    }
+
+    private static bool IsStreamInfo(byte[] packet)
+    {
+        if (packet == null || packet.Length < 4)
+            return false;
+
+        int type = packet[0] & 0x7F;
+        int length = (packet[1] << 16) |
+                     (packet[2] << 8) |
+                      packet[3];
+
+        return type == 0 &&
+               length == 34 &&
+               packet.Length == 38;
+    }
+
     public static bool IsOggFlac(string inputPath)
     {
         try
         {
-            using (FileStream input = new FileStream(inputPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+            using (FileStream input = new FileStream(
+                inputPath, FileMode.Open, FileAccess.Read, FileShare.Read))
             {
+				if (!SeekToOggStart(input)) return false;
                 OggPacketReader ogg = new OggPacketReader(input);
                 byte[] first = ogg.NextPacket();
-                return first != null && first.Length >= 13 && first[0] == 0x7F &&
-                    Encoding.ASCII.GetString(first, 1, 4) == "FLAC";
+
+                return IsOfficialMapping(first) ||
+                       IsLegacyMapping(first);
             }
         }
-        catch { return false; }
+        catch
+        {
+            return false;
+        }
     }
+	
+	private static bool SeekToOggStart(FileStream input)
+	{
+		byte[] id3 = new byte[10];
+		long start = 0;
+		if (input.Read(id3, 0, 10) == 10 && id3[0] == 'I' && id3[1] == 'D' && id3[2] == '3' &&
+			((id3[6] | id3[7] | id3[8] | id3[9]) & 0x80) == 0)
+		{
+			long size = ((long)id3[6] << 21) | ((long)id3[7] << 14) | ((long)id3[8] << 7) | id3[9];
+			start = 10 + size + (((id3[5] & 0x10) != 0) ? 10 : 0);
+		}
+		input.Position = start;
+		byte[] sig = new byte[4];
+		bool ok = input.Read(sig, 0, 4) == 4 && sig[0] == 'O' && sig[1] == 'g' && sig[2] == 'g' && sig[3] == 'S';
+		input.Position = start;
+		return ok;
+	}
 
     public static string Remux(string inputPath, string outputPath)
     {
         try
         {
-            using (FileStream input = new FileStream(inputPath, FileMode.Open, FileAccess.Read, FileShare.Read))
-            {
+            using (FileStream input = new FileStream(
+                inputPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {	
+				if (!SeekToOggStart(input)) return "Ogg file does not contain a supported Ogg FLAC stream";
                 OggPacketReader ogg = new OggPacketReader(input);
-                using (FileStream output = new FileStream(outputPath, FileMode.Create, FileAccess.ReadWrite, FileShare.None))
+
+                using (FileStream output = new FileStream(
+                    outputPath, FileMode.Create,
+                    FileAccess.ReadWrite, FileShare.None))
                 {
-                byte[] first = ogg.NextPacket();
-                if (first == null || first.Length < 51 ||
-                    first[0] != 0x7F ||
-                    Encoding.ASCII.GetString(first, 1, 4) != "FLAC" ||
-                    first[5] != 1 || first[6] != 0 ||
-                    Encoding.ASCII.GetString(first, 9, 4) != "fLaC")
-                    return "Ogg file does not contain a supported Ogg FLAC stream";
+                    byte[] first = ogg.NextPacket();
 
-                int headerPackets = (first[7] << 8) | first[8];
+                    bool official = IsOfficialMapping(first);
+                    bool legacy = IsLegacyMapping(first);
 
-                // The first native FLAC metadata block must be STREAMINFO (34 bytes).
-                if ((first[13] & 0x7F) != 0 ||
-                    ((first[14] << 16) | (first[15] << 8) | first[16]) != 34)
-                    return "Ogg FLAC is missing a valid STREAMINFO block";
+                    if (!official && !legacy)
+                        return "Ogg file does not contain a supported Ogg FLAC stream";
 
-                byte[] nativeHeader = new byte[first.Length - 9];
-                Buffer.BlockCopy(first, 9, nativeHeader, 0, nativeHeader.Length);
+                    int headerPackets = 0;
+                    bool lastMetadataBlock = false;
+                    int metadataPackets = 0;
 
-                // Write the native FLAC header first. The EOS granule is only known
-                // after the Ogg pages have been consumed, so patch total-samples later.
-                output.Write(nativeHeader, 0, nativeHeader.Length);
-
-                // The mapping's count is the number of metadata packets after packet 1.
-				// A count of zero means the number is unknown, so use the last-block flag.
-				bool lastMetadataBlock = (first[13] & 0x80) != 0;
-				int metadataPackets = 0;
-
-				while (!lastMetadataBlock && (headerPackets == 0 || metadataPackets < headerPackets))
-				{
-					byte[] metadata = ogg.NextPacket();
-
-					if (metadata == null || metadata.Length < 4)
-						return "Ogg FLAC metadata is incomplete";
-					int blockType = metadata[0] & 0x7F;
-					int blockLength = (metadata[1] << 16) | (metadata[2] << 8) | metadata[3];
-					if (blockType == 127 || blockLength != metadata.Length - 4)
-						return "Ogg FLAC contains an invalid metadata block";
-
-					lastMetadataBlock = (metadata[0] & 0x80) != 0;
-
-					output.Write(metadata, 0, metadata.Length);
-					metadataPackets++;
-				}
-
-				if (!lastMetadataBlock ||
-					(headerPackets != 0 && metadataPackets != headerPackets))
-					return "Ogg FLAC metadata is incomplete";
-
-                int audioPackets = 0;
-                byte[] packet;
-                while ((packet = ogg.NextPacket()) != null)
-                {
-                    if (packet.Length == 0) continue;
-                    output.Write(packet, 0, packet.Length);
-                    audioPackets++;
-                }
-
-                if (audioPackets == 0)
-                    return "Ogg FLAC contains no audio frames";
-
-                // Some encoders leave total-samples as zero in STREAMINFO.
-                // Ogg's EOS granule position supplies the decoded sample count.
-                long eosGranule = ogg.EosGranule;
-                if (eosGranule > 0 && eosGranule < (1L << 36))
-                {
-                    output.Position = 18; // fLaC + metadata header + STREAMINFO[10]
-                    byte[] sampleCountBytes = new byte[8];
-                    if (output.Read(sampleCountBytes, 0, 8) == 8)
+                    if (official)
                     {
-                        ulong packed = 0;
-                        for (int i = 0; i < 8; i++) packed = (packed << 8) | sampleCountBytes[i];
-                        ulong oldCount = packed & 0xFFFFFFFFFUL;
-                        if (oldCount == 0)
+                        headerPackets = (first[7] << 8) | first[8];
+
+                        // First packet contains the native FLAC signature
+                        // and the STREAMINFO metadata block.
+                        if (!IsStreamInfo(
+                            new byte[] {
+                                first[13], first[14], first[15], first[16],
+                                first[17], first[18], first[19], first[20],
+                                first[21], first[22], first[23], first[24],
+                                first[25], first[26], first[27], first[28],
+                                first[29], first[30], first[31], first[32],
+                                first[33], first[34], first[35], first[36],
+                                first[37], first[38], first[39], first[40],
+                                first[41], first[42], first[43], first[44],
+                                first[45], first[46], first[47], first[48],
+                                first[49], first[50]
+                            }))
+                            return "Ogg FLAC is missing a valid STREAMINFO block";
+
+                        byte[] nativeHeader = new byte[first.Length - 9];
+                        Buffer.BlockCopy(
+                            first, 9, nativeHeader, 0, nativeHeader.Length);
+
+                        output.Write(
+                            nativeHeader, 0, nativeHeader.Length);
+
+                        lastMetadataBlock = (first[13] & 0x80) != 0;
+                    }
+                    else
+                    {
+                        // Legacy mapping: the first packet contains only
+                        // the native FLAC signature.
+                        output.Write(first, 0, first.Length);
+                    }
+
+                    // Read the remaining metadata packets.
+                    while (!lastMetadataBlock &&
+                           (!official || headerPackets == 0 ||
+                            metadataPackets < headerPackets))
+                    {
+                        byte[] metadata = ogg.NextPacket();
+
+                        if (metadata == null || metadata.Length < 4)
+                            return "Ogg FLAC metadata is incomplete";
+
+                        int blockType = metadata[0] & 0x7F;
+                        int blockLength =
+                            (metadata[1] << 16) |
+                            (metadata[2] << 8) |
+                             metadata[3];
+
+                        if (blockType == 127 ||
+                            blockLength != metadata.Length - 4)
+                            return "Ogg FLAC contains an invalid metadata block";
+
+                        // STREAMINFO must be the first native metadata block.
+                        if (metadataPackets == 0 &&
+                            legacy && !IsStreamInfo(metadata))
+                            return "Ogg FLAC is missing a valid STREAMINFO block";
+
+                        if (metadataPackets == 0 &&
+                            official && blockType == 0)
+                            return "Ogg FLAC contains duplicate STREAMINFO metadata";
+
+                        output.Write(metadata, 0, metadata.Length);
+
+                        lastMetadataBlock = (metadata[0] & 0x80) != 0;
+                        metadataPackets++;
+                    }
+
+                    if (!lastMetadataBlock ||
+                        (official && headerPackets != 0 &&
+                         metadataPackets != headerPackets))
+                        return "Ogg FLAC metadata is incomplete";
+
+                    // Copy audio packets unchanged.
+                    int audioPackets = 0;
+                    byte[] packet;
+
+                    while ((packet = ogg.NextPacket()) != null)
+                    {
+                        if (packet.Length == 0)
+                            continue;
+
+                        output.Write(packet, 0, packet.Length);
+                        audioPackets++;
+                    }
+
+                    if (audioPackets == 0)
+                        return "Ogg FLAC contains no audio frames";
+
+                    // Use the EOS granule position when STREAMINFO
+                    // does not contain a total-sample count.
+                    long eosGranule = ogg.EosGranule;
+
+                    if (eosGranule > 0 && eosGranule < (1L << 36))
+                    {
+                        output.Position = 18;
+
+                        byte[] sampleCountBytes = new byte[8];
+
+                        if (output.Read(sampleCountBytes, 0, 8) == 8)
                         {
-                            packed = (packed & ~0xFFFFFFFFFUL) | (ulong)eosGranule;
-                            for (int i = 7; i >= 0; i--)
+                            ulong packed = 0;
+
+                            for (int i = 0; i < 8; i++)
+                                packed = (packed << 8) | sampleCountBytes[i];
+
+                            ulong oldCount = packed & 0xFFFFFFFFFUL;
+
+                            if (oldCount == 0)
                             {
-                                sampleCountBytes[i] = (byte)(packed & 0xFF);
-                                packed >>= 8;
+                                packed = (packed & ~0xFFFFFFFFFUL) |
+                                         (ulong)eosGranule;
+
+                                for (int i = 7; i >= 0; i--)
+                                {
+                                    sampleCountBytes[i] =
+                                        (byte)(packed & 0xFF);
+                                    packed >>= 8;
+                                }
+
+                                output.Position = 18;
+                                output.Write(sampleCountBytes, 0, 8);
                             }
-                            output.Position = 18;
-                            output.Write(sampleCountBytes, 0, 8);
                         }
                     }
-                }
-                return null;
+
+                    return null;
                 }
             }
         }
@@ -7499,16 +8056,37 @@ function Get-PlayablePath {
 
     $ext = [System.IO.Path]::GetExtension($File).ToLowerInvariant()
 
-    # Ogg FLAC uses Ogg as its container; rebuild the native FLAC stream for MFPlay.
-    if (($ext -eq '.ogg' -or $ext -eq '.oga') -and [OggFlacRemuxer]::IsOggFlac($File)) {
+    # Sanitize native FLAC metadata and validate the first frame before MFPlay.
+    if ($ext -eq '.flac') {
         $flac = Join-Path $global:TempAudioDir ([guid]::NewGuid().ToString('N') + '.flac')
         try {
             [void][System.IO.Directory]::CreateDirectory($global:TempAudioDir)
-            $err = [OggFlacRemuxer]::Remux($File, $flac)
+            $err = [FlacMetadataSanitizer]::Prepare($File, $flac)
+            if (-not $err) { $global:TempAudioFile = $flac; return $flac }
+            Write-Host "  $err" -ForegroundColor Red
+        }
+        catch { Write-Host "  FLAC preparation failed: $($_.Exception.Message)" -ForegroundColor Red }
+        if (Test-Path -LiteralPath $flac) { Remove-Item -LiteralPath $flac -Force -ErrorAction SilentlyContinue }
+        return $File
+    }
+
+    # Ogg FLAC uses Ogg as its container; rebuild the native FLAC stream for MFPlay.
+    if (($ext -eq '.ogg' -or $ext -eq '.oga' -or $ext -eq '.mp3') -and [OggFlacRemuxer]::IsOggFlac($File)) {
+		$raw = Join-Path $global:TempAudioDir ([guid]::NewGuid().ToString('N') + '.raw.flac')
+        $flac = Join-Path $global:TempAudioDir ([guid]::NewGuid().ToString('N') + '.flac')
+        try {
+            [void][System.IO.Directory]::CreateDirectory($global:TempAudioDir)
+            $err = [OggFlacRemuxer]::Remux($File, $raw)
+			if (-not $err) { $err = [FlacMetadataSanitizer]::Prepare($raw, $flac) }
             if (-not $err) { $global:TempAudioFile = $flac; return $flac }
             Write-Host "  $err" -ForegroundColor Red
         }
         catch { Write-Host "  Ogg FLAC preparation failed: $($_.Exception.Message)" -ForegroundColor Red }
+		finally {
+			if (Test-Path -LiteralPath $raw) {
+				Remove-Item -LiteralPath $raw -Force -ErrorAction SilentlyContinue
+			}
+		}		
         if (Test-Path -LiteralPath $flac) { Remove-Item -LiteralPath $flac -Force -ErrorAction SilentlyContinue }
         return $File
     }
@@ -7834,7 +8412,33 @@ function Play-Current {
         }
         return
     }
-
+	
+	if ($ext -eq '.mp3' -and [OggFlacRemuxer]::IsOggFlac($file)) {
+        $flacPath = Get-PlayablePath $file
+        if ($flacPath -eq $file) {
+            Write-Host "  Could not prepare Ogg FLAC for playback." -ForegroundColor Red
+            return
+        }
+        try {
+            [NativeMfAudioEngine]::Open($flacPath)
+            $global:Alias = 'MFPlayAudio'
+            [System.Windows.Forms.Application]::DoEvents()
+            Set-PlayerVolume $global:Volume $true
+            $global:Paused = $false
+            $global:AudioHasPlayed = $false
+            $global:PlayStartedAt = [DateTime]::UtcNow
+            $global:ArrowSteps = 0
+            Update-KeyBuffer
+            $global:SeekEnabled = $true
+        }
+        catch {
+            Remove-TempAudio
+            [NativeMfAudioEngine]::Close()
+            $global:Alias = $null
+            Write-Host "  Could not decode/play Ogg FLAC: $($_.Exception.Message)" -ForegroundColor Red
+        }
+        return
+    }
 
     if ($ext -eq '.ogg' -or $ext -eq '.oga' -or $ext -eq '.aiff' -or $ext -eq '.aif' -or $ext -eq '.aifc') {
         # Ogg FLAC must be handled before the generic Ogg Vorbis/Opus path.
