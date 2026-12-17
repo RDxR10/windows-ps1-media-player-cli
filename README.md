@@ -110,3 +110,5 @@ ChatGPT & Claude
 * 12-12-2026 [FEAT]: Playback support has been added for OGA and OggPCM files, along with multichannel playback for OGG Vorbis and OggPCM, including surround sound and Ambisonics support.
 
 * 13-12-2026 [FEAT]: Video playback now uses the Media Foundation Media Engine in place of MFPlay, and the bottom control panel is hidden in fullscreen mode. Also, WebM files are now recognized and played in the video window.
+
+* 17-12-2026 [FIX]: Certain FLAC playback issues have been fixed: metadata and first-frame validation has been corrected to prevent valid files from being incorrectly rejected, and leading and trailing ID3v2, ID3v1 and APEv2 tags are skipped or stripped. Ogg FLAC files renamed with an .mp3 extension or carrying ID3 tags are now detected and played, and the legacy Ogg FLAC mapping is supported. 
