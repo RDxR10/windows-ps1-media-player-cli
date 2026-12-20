@@ -9106,7 +9106,7 @@ try {
         Write-Host "====================================" -ForegroundColor DarkCyan
         Write-Host "   WINDOWS PS1 MEDIA PLAYER CLI" -ForegroundColor Cyan
         Write-Host "====================================" -ForegroundColor DarkCyan
-        Write-Host "  1. Audio  (MP3 · WAV · FLAC · M4A/M4B/M4R · AAC · WMA · OGG/OGA/OPUS · AIFF/AIF/AIFC · ALAC · CAF)"
+        Write-Host "  1. Audio  (MP3 · WAV · FLAC · M4A/M4B/M4R · AAC · WMA · OGG/OGA · OPUS · AIFF/AIF/AIFC · ALAC · CAF)"
         Write-Host "  2. Video  (GUI window; also opens any audio file)"
         Write-Host "  0. Exit"
         Write-Host ""
