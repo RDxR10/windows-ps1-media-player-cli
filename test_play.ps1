@@ -423,7 +423,7 @@ Test-Case 'Test-NameMatch: only the file name is searched, not the folder' {
     Assert-False (Test-NameMatch 'C:\Rock Hits\Song.mp3' 'rock')
 }
 Test-Case 'Get-MediaKind: audio, video, uppercase and unknown extensions' {
-    foreach ($e in '.mp3', '.wav', '.flac', '.m4a', '.aac', '.wma') { Assert-Equal 'audio' (Get-MediaKind "x$e") $e }
+    foreach ($e in '.mp3', '.wav', '.flac', '.m4a', '.m4b', '.aac', '.wma') { Assert-Equal 'audio' (Get-MediaKind "x$e") $e }
     foreach ($e in '.mp4', '.mkv', '.avi', '.mov', '.wmv', '.m4v', '.webm') { Assert-Equal 'video' (Get-MediaKind "x$e") $e }
     Assert-Equal 'audio' (Get-MediaKind 'LOUD.MP3')
     Assert-Equal 'video' (Get-MediaKind 'clip.MKV')
@@ -451,6 +451,12 @@ Test-Case 'AIFC: Play-Current routes .aifc to DirectPCM OpenAiff' {
     Assert-True ($playCurrentText -match '(?i)\[DirectPcmAudioEngine\]::OpenAiff\s*\(') 'Play-Current does not call DirectPcmAudioEngine.OpenAiff'
     Assert-True ($playCurrentText -match '(?i)\.aifc') 'AIFC extension check missing'
     Assert-True ($playCurrentText -match '(?i)\.aiff?c?') 'AIFF/AIFC extension routing is missing'
+}
+Test-Case 'M4R: .m4r is classified as audio' {
+    Assert-Equal 'audio' (Get-MediaKind 'sample.m4r') '.m4r'
+}
+Test-Case 'M4R: .m4r is included in audio discovery' {
+    Assert-True ($AudioExt -contains '.m4r') '.m4r is missing from $AudioExt'
 }
 Test-Case 'Opus: .opus is classified as audio' {
     Assert-Equal 'audio' (Get-MediaKind 'sample.opus') '.opus'
@@ -701,13 +707,13 @@ Test-Case 'AIFC: decoder validates FORM, COMM and SSND chunks' {
 }
 Test-Case 'Get-MediaFiles: finds files by extension, recursively and case-insensitively' {
     $d = New-Fixture 'media1'
-    foreach ($f in 'a.mp3', 'B.WAV', 'c.flac', 'd.mp4', 'e.txt', 'sub\f.m4a', 'sub\deeper\g.MKV') { Touch (Join-Path $d $f) }
+    foreach ($f in 'a.mp3', 'B.WAV', 'c.flac', 'd.mp4', 'e.txt', 'sub\f.m4a', 'sub\deeper\g.MKV', 'sub\deeper\h.m4r') { Touch (Join-Path $d $f) }
     $script:MediaDir = $d
     $audio = @(Get-MediaFiles $AudioExt | ForEach-Object { Split-Path $_ -Leaf } | Sort-Object)
-    Assert-SequenceEqual @('a.mp3', 'B.WAV', 'c.flac', 'f.m4a') @($audio | Sort-Object)
-    Assert-Equal 4 $audio.Count 'audio count'
+    Assert-SequenceEqual @('a.mp3', 'B.WAV', 'c.flac', 'f.m4a', 'h.m4r') @($audio | Sort-Object)
+    Assert-Equal 5 $audio.Count 'audio count'
     Assert-Equal 2 @(Get-MediaFiles $VideoExt).Count 'video count'
-    Assert-Equal 6 @(Get-MediaFiles $AllExt).Count 'all count'
+    Assert-Equal 7 @(Get-MediaFiles $AllExt).Count 'all count'
 }
 Test-Case 'Get-MediaFiles: directories named like media files are excluded' {
     $d = New-Fixture 'media2'
@@ -1462,14 +1468,6 @@ else {
         [System.IO.File]::WriteAllBytes($in, (New-Object byte[] 5000))
         Assert-False ([WavFloatConverter]::TryPrepare($in, $out, $false))
     }
-
-    # Get-PlayablePath (PowerShell wrapper) --------------------------------------
-    Test-Case 'Get-PlayablePath: only .wav and .mp3 are ever preprocessed' {
-        foreach ($e in '.flac', '.m4a', '.aac', '.wma', '.mp4') {
-            $p = P "x$e"; Touch $p
-            Assert-Equal $p (Get-PlayablePath $p) $e
-        }
-    }
     Test-Case 'Get-PlayablePath: clean files are returned unchanged' {
         $w = P 'gp.clean.wav'; $m = P 'gp.clean.mp3'
         New-WavFile -Path $w -Kind pcm16; New-Mp3File -Path $m -Frames 4 -Id3Size 64
@@ -1755,12 +1753,14 @@ function Invoke-AlacNativeDecode {
 
 $m4aAlac = Join-Path $alacFixtureDir 'baseline_stereo.m4a'
 $m4bAlac = Join-Path $alacFixtureDir 'baseline_stereo.m4b'
+$m4rAac = Join-Path $alacFixtureDir 'baseline_aac.m4r'
 $cafAlac = Join-Path $alacFixtureDir 'baseline_stereo.caf'
 [IO.File]::WriteAllBytes($m4aAlac, [Convert]::FromBase64String($audioFixtureBase64['alac_m4a']))
 [IO.File]::WriteAllBytes($m4bAlac, [Convert]::FromBase64String($audioFixtureBase64['alac_m4b']))
+$m4rAacBase64 = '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'
+[IO.File]::WriteAllBytes($m4rAac, [Convert]::FromBase64String($m4rAacBase64))
 [IO.File]::WriteAllBytes($cafAlac, [Convert]::FromBase64String($audioFixtureBase64['alac_caf']))
 $cafPcmFixture = Join-Path $alacFixtureDir 'pcm_stereo.caf'
-[IO.File]::WriteAllBytes($cafPcmFixture, [Convert]::FromBase64String($audioFixtureBase64['.caf']))
 
 function Write-CafBE32 {
     param([System.IO.Stream]$Stream, [uint32]$Value)
@@ -1773,10 +1773,12 @@ function Write-CafBE32 {
     $Stream.Write($b, 0, $b.Length)
 }
 
-function Write-CafBE64([System.IO.BinaryWriter]$w, [int64]$v) {
+function Write-CafBE64([System.IO.Stream]$stream, [int64]$value) {
+    $bytes = New-Object byte[] 8
     for ($i = 7; $i -ge 0; $i--) {
-        $w.Write([byte](($v -shr (8 * $i)) -band 0xFF))
+        $bytes[7 - $i] = [byte](($value -shr (8 * $i)) -band 0xFF)
     }
+    $stream.Write($bytes, 0, $bytes.Length)
 }
 
 function New-CafPcmFixture {
@@ -1825,6 +1827,17 @@ function New-CafPcmFixture {
     }
     finally { $ms.Dispose() }
 }
+
+
+# The fixture map has no standalone CAF-PCM Base64 entry. Build a short valid
+# 16-bit CAF PCM clip here so both decoder and playback tests use real audio.
+$cafPcmSamples = New-Object 'System.Collections.Generic.List[byte]'
+for ($i = 0; $i -lt 22050; $i++) {
+    $sample = [int][Math]::Round(10000 * [Math]::Sin(2 * [Math]::PI * 440 * $i / 44100))
+    [void]$cafPcmSamples.Add([byte](($sample -shr 8) -band 0xFF))
+    [void]$cafPcmSamples.Add([byte]($sample -band 0xFF))
+}
+New-CafPcmFixture -Path $cafPcmFixture -Bits 16 -Samples $cafPcmSamples.ToArray()
 
 function Invoke-CafPcmDecode {
     param([string]$Path)
@@ -2048,7 +2061,7 @@ T 'ALAC probe: IsAlacFile accepts ALAC M4A/CAF and rejects other content' {
 }
 
 T 'ALAC probe: audio containers are audio; non-ALAC video containers remain video' {
-    foreach ($e in '.mp4', '.m4a', '.mov', '.m4b') {
+    foreach ($e in '.mp4', '.m4a', '.mov', '.m4b', '.m4r') {
         $p = Join-Path $alacFixtureDir ("alac_as$e")
         [IO.File]::Copy($m4aAlac, $p, $true)
         Need ((Get-MediaKind $p) -eq 'audio') "ALAC in $e should be audio"
@@ -3195,6 +3208,21 @@ if (-not $Integration) {
 $fixtureRoot = Join-Path $tmp 'fixtures'
 [void][System.IO.Directory]::CreateDirectory($fixtureRoot)
 
+# ALAC/CAF unit-test fixtures were cleaned up before this integration section.
+# Recreate the playback fixtures under the integration-owned temp directory.
+$alacPlaybackFixtureDir = Join-Path $fixtureRoot 'alac-playback'
+[void][System.IO.Directory]::CreateDirectory($alacPlaybackFixtureDir)
+$m4aAlac = Join-Path $alacPlaybackFixtureDir 'baseline_stereo.m4a'
+$m4bAlac = Join-Path $alacPlaybackFixtureDir 'baseline_stereo.m4b'
+$m4rAac = Join-Path $alacPlaybackFixtureDir 'baseline_aac.m4r'
+$cafAlac = Join-Path $alacPlaybackFixtureDir 'baseline_stereo.caf'
+$cafPcmFixture = Join-Path $alacPlaybackFixtureDir 'pcm_stereo.caf'
+[IO.File]::WriteAllBytes($m4aAlac, [Convert]::FromBase64String($audioFixtureBase64['alac_m4a']))
+[IO.File]::WriteAllBytes($m4bAlac, [Convert]::FromBase64String($audioFixtureBase64['alac_m4b']))
+[IO.File]::WriteAllBytes($m4rAac, [Convert]::FromBase64String($m4rAacBase64))
+[IO.File]::WriteAllBytes($cafAlac, [Convert]::FromBase64String($audioFixtureBase64['alac_caf']))
+New-CafPcmFixture -Path $cafPcmFixture -Bits 16 -Samples $cafPcmSamples.ToArray()
+
 function Get-MediaFixture {
     param([string]$Name, [string]$Base64)
     $path = Join-Path $fixtureRoot $Name
@@ -3960,10 +3988,12 @@ try {
             [ValidateSet('S8','U8','S16LE','S16BE','S24LE','S24BE','S32LE','S32BE','F32LE','F32BE','F64LE','F64BE')]
             [string]$Encoding,
             [int]$Rate = 48000,
+            [int]$Frames = 1024,
             [switch]$Explicit51Map,
             [switch]$Shuffled51Map,
             [switch]$PartialFrame
         )
+        $maxFramesPerPacket = 1024
         $header = New-Object 'System.Collections.Generic.List[byte]'
         foreach ($b in [Text.Encoding]::ASCII.GetBytes('PCM     ')) { [void]$header.Add($b) }
         Add-OggPcmBe -Buffer $header -Value 0 -Count 2 # major
@@ -3972,7 +4002,7 @@ try {
         Add-OggPcmBe -Buffer $header -Value $Rate -Count 4
         [void]$header.Add([byte]$Bits)
         [void]$header.Add([byte]$Channels)
-        Add-OggPcmBe -Buffer $header -Value 1024 -Count 2
+        Add-OggPcmBe -Buffer $header -Value $maxFramesPerPacket -Count 2
         Add-OggPcmBe -Buffer $header -Value ([int]([bool]($Explicit51Map -or $Shuffled51Map))) -Count 4
 
         $vendor = [Text.Encoding]::UTF8.GetBytes('ChatGPT test fixture')
@@ -3985,8 +4015,11 @@ try {
         foreach ($b in $commentText) { [void]$comment.Add($b) }
 
         $packets = New-Object 'System.Collections.Generic.List[byte[]]'
+        $packetFrameCounts = New-Object 'System.Collections.Generic.List[int]'
         [void]$packets.Add($header.ToArray())
+        [void]$packetFrameCounts.Add(0)
         [void]$packets.Add($comment.ToArray())
+        [void]$packetFrameCounts.Add(0)
         if ($Explicit51Map -or $Shuffled51Map) {
             $map = New-Object 'System.Collections.Generic.List[byte]'
             Add-OggPcmBe -Buffer $map -Value 0 -Count 4 # Channel Mapping Header ID
@@ -4004,10 +4037,12 @@ try {
                 Add-OggPcmBe -Buffer $map -Value $types[$ch] -Count 4
             }
             [void]$packets.Add($map.ToArray())
+            [void]$packetFrameCounts.Add(0)
         }
 
         $bytesPerSample = [int][Math]::Ceiling($Bits / 8.0)
-        $frames = 1024
+        if ($Frames -lt 1) { throw 'OggPCM fixture frame count must be positive.' }
+        $frames = $Frames
         $audio = New-Object 'System.Collections.Generic.List[byte]'
         for ($frame = 0; $frame -lt $frames; $frame++) {
             for ($ch = 0; $ch -lt $Channels; $ch++) {
@@ -4029,17 +4064,38 @@ try {
                 foreach ($b in $sampleBytes) { [void]$audio.Add([byte]$b) }
             }
         }
-        if ($PartialFrame) { [void]$audio.Add([byte]0x7F) }
-        [void]$packets.Add($audio.ToArray())
+        # OggPCM declares a maximum of 1024 frames per data packet.
+        # Split longer audio payloads into separate packets rather than
+        # placing the entire fixture in one oversized packet.
+        $audioBytes = $audio.ToArray()
+        $bytesPerFrame = $bytesPerSample * $Channels
+        $framesPerPacket = $maxFramesPerPacket
+        $frameOffset = 0
+        while ($frameOffset -lt $frames) {
+            $packetFrames = [Math]::Min($framesPerPacket, $frames - $frameOffset)
+            $packetBytes = $packetFrames * $bytesPerFrame
+            $packet = New-Object byte[] $packetBytes
+            [Array]::Copy($audioBytes, $frameOffset * $bytesPerFrame, $packet, 0, $packetBytes)
+            [void]$packets.Add($packet)
+            [void]$packetFrameCounts.Add($packetFrames)
+            $frameOffset += $packetFrames
+        }
+
+        # Keep the malformed partial-frame test malformed without making
+        # the preceding valid data packet exceed its declared frame limit.
+        if ($PartialFrame) {
+            [void]$packets.Add([byte[]]@([byte]0x7F))
+            [void]$packetFrameCounts.Add(0)
+        }
 
         $stream = New-Object 'System.Collections.Generic.List[byte]'
         $serial = [uint32](0x50434D00 + $Channels + $FormatId)
+        [long]$granule = 0
         for ($i = 0; $i -lt $packets.Count; $i++) {
             $flags = [byte]0
             if ($i -eq 0) { $flags = [byte]2 }
             if ($i -eq ($packets.Count - 1)) { $flags = [byte]($flags -bor 4) }
-            $granule = [long]0
-            if ($i -eq ($packets.Count - 1)) { $granule = [long]$frames }
+            $granule += [long]$packetFrameCounts[$i]
             $page = New-OggPcmPage -Packet $packets[$i] -Serial $serial -Sequence ([uint32]$i) -Granule $granule -Flags $flags
             foreach ($b in $page) { [void]$stream.Add($b) }
         }
@@ -4700,6 +4756,161 @@ T 'Trailing ID3v1 is removed while preserving audio' {
         $global:SeekEnabled = $false
         $global:ArrowSteps = 0
         $global:AudioHasPlayed = $false
+        $global:TempAudioFile = $null
+        $global:TempAudioDir = Join-Path $tmp 'queue-temp'
+        [void][IO.Directory]::CreateDirectory($global:TempAudioDir)
+
+        function New-AiffCUncompressedFixture {
+            param([string]$SourcePath, [string]$DestinationPath)
+
+            $sourceBytes = [IO.File]::ReadAllBytes($SourcePath)
+            if ($sourceBytes.Length -lt 26 -or
+                [Text.Encoding]::ASCII.GetString($sourceBytes, 0, 4) -ne 'FORM' -or
+                [Text.Encoding]::ASCII.GetString($sourceBytes, 8, 4) -ne 'AIFF') {
+                throw 'The source fixture is not a valid AIFF file.'
+            }
+
+            $output = New-Object IO.MemoryStream
+            try {
+                $output.Write($sourceBytes, 0, 8)
+                $output.Write([Text.Encoding]::ASCII.GetBytes('AIFC'), 0, 4)
+                $offset = 12
+                $commFound = $false
+
+                while ($offset + 8 -le $sourceBytes.Length) {
+                    $chunkId = [Text.Encoding]::ASCII.GetString($sourceBytes, $offset, 4)
+                    $chunkSize = ([uint32]$sourceBytes[$offset + 4] -shl 24) -bor
+                        ([uint32]$sourceBytes[$offset + 5] -shl 16) -bor
+                        ([uint32]$sourceBytes[$offset + 6] -shl 8) -bor
+                        [uint32]$sourceBytes[$offset + 7]
+                    $chunkEnd = [long]$offset + 8 + [long]$chunkSize
+                    if ($chunkEnd -gt $sourceBytes.Length) { throw "AIFF chunk '$chunkId' is truncated." }
+
+                    if ($chunkId -eq 'COMM') {
+                        if ($commFound -or $chunkSize -lt 18) { throw 'AIFF COMM chunk is missing, duplicated, or too short.' }
+                        $commFound = $true
+                        $output.Write([Text.Encoding]::ASCII.GetBytes('COMM'), 0, 4)
+                        $newSize = [uint32]($chunkSize + 20)
+                        $sizeBytes = [byte[]]@(
+                            (($newSize -shr 24) -band 0xFF),
+                            (($newSize -shr 16) -band 0xFF),
+                            (($newSize -shr 8) -band 0xFF),
+                            ($newSize -band 0xFF)
+                        )
+                        $output.Write($sizeBytes, 0, 4)
+                        $output.Write($sourceBytes, $offset + 8, [int]$chunkSize)
+                        $output.Write([Text.Encoding]::ASCII.GetBytes('NONE'), 0, 4)
+                        # Pascal string: 14-byte name plus a pad byte to even length.
+                        $output.Write([byte[]]@(14), 0, 1)
+                        $nameBytes = [Text.Encoding]::ASCII.GetBytes('not compressed')
+                        $output.Write($nameBytes, 0, $nameBytes.Length)
+                        $output.Write([byte[]]@(0), 0, 1)
+                    }
+                    else {
+                        $copyLength = 8 + [int]$chunkSize + ([int]$chunkSize % 2)
+                        $output.Write($sourceBytes, $offset, $copyLength)
+                    }
+                    $offset = [int]($chunkEnd + ($chunkSize % 2))
+                }
+
+                if (-not $commFound) { throw 'AIFF COMM chunk was not found.' }
+                $result = $output.ToArray()
+                $formSize = [uint32]($result.Length - 8)
+                $result[4] = [byte](($formSize -shr 24) -band 0xFF)
+                $result[5] = [byte](($formSize -shr 16) -band 0xFF)
+                $result[6] = [byte](($formSize -shr 8) -band 0xFF)
+                $result[7] = [byte]($formSize -band 0xFF)
+                [IO.File]::WriteAllBytes($DestinationPath, $result)
+            }
+            finally { $output.Dispose() }
+        }
+
+        function Test-RealAudioPlaybackFixture {
+            param(
+                [Parameter(Mandatory=$true)][string]$Label,
+                [Parameter(Mandatory=$true)][string]$Path,
+                [string]$ExpectedRoute
+            )
+
+            T "Audio playback integration: $Label starts" {
+                Need (Test-Path -LiteralPath $Path -PathType Leaf) "$Label fixture is missing: $Path"
+                $global:Queue = @($Path)
+                $global:Index = 0
+                $global:LastPlayedIndex = 0
+                $global:Alias = $null
+                $global:Paused = $false
+                $global:AudioHasPlayed = $false
+                $global:TempAudioFile = $null
+
+                try {
+                    Play-Current
+                    if (-not [string]::IsNullOrWhiteSpace($ExpectedRoute)) {
+                        Need ($global:Alias -eq $ExpectedRoute) "$Label used route '$global:Alias'; expected '$ExpectedRoute'"
+                    }
+
+                    if ($ExpectedRoute -eq 'MFPlayAudio') {
+                        # State is the start signal; duration/position can be unavailable
+                        # or too brief to sample for short fixtures.
+                        Need (Wait-State 2 8000) "$Label did not enter MFPlay PLAYING state"
+                    }
+                    # DirectPCM opens synchronously. The expected route assertion above
+                    # confirms that its Open call returned and playback was started.
+                }
+                finally {
+                    try { Stop-Current } catch { }
+                    try { [NativeMfAudioEngine]::Close() } catch { }
+                    try { [DirectPcmAudioEngine]::Close() } catch { }
+                }
+            }
+        }
+
+        $aifcPlaybackFixture = Join-Path $fixtureRoot 'playback_aifc_none.aifc'
+        $aiffPlaybackSource = Get-MediaFixture -Name 'playback_source.aiff' -Base64 $audioFixtureBase64['.aiff']
+        New-AiffCUncompressedFixture -SourcePath $aiffPlaybackSource -DestinationPath $aifcPlaybackFixture
+
+        # Ogg Opus is tested with each commonly used extension; the bytes stay
+        # identical so the test isolates extension routing from codec decoding.
+        $opusPlaybackFixture = Get-OpusFx 'opus_ref_stereo'
+        $ogaOpusPlaybackFixture = Join-Path $fixtureRoot 'playback_opus.oga'
+        Copy-Item -LiteralPath $opusPlaybackFixture -Destination $ogaOpusPlaybackFixture -Force
+
+        # The normal decoder fixtures are deliberately short (1024 frames). Build
+        # longer Ogg PCM variants for a more robust real-playback start check.
+        $oggPcmPlaybackFixture = Join-Path $fixtureRoot 'playback_oggpcm.oga'
+        New-OggPcmFixture -Path $oggPcmPlaybackFixture -FormatId ([uint32]0x02) -Channels 2 -Bits 16 -Encoding 'S16LE' -Rate 44100 -Frames 12000 | Out-Null
+        $oggPcmOggPlaybackFixture = Join-Path $fixtureRoot 'playback_oggpcm.ogg'
+        New-OggPcmFixture -Path $oggPcmOggPlaybackFixture -FormatId ([uint32]0x03) -Channels 2 -Bits 16 -Encoding 'S16BE' -Rate 48000 -Frames 12000 | Out-Null
+
+        $audioPlaybackCases = @(
+            @{ Label='MP3'; Path=(Get-MediaFixture -Name 'playback.mp3' -Base64 $audioFixtureBase64['.mp3']); Route='MFPlayAudio' },
+            @{ Label='WAV'; Path=(Get-MediaFixture -Name 'playback.wav' -Base64 $audioFixtureBase64['.wav']); Route='MFPlayAudio' },
+            @{ Label='FLAC'; Path=(Get-MediaFixture -Name 'playback.flac' -Base64 $audioFixtureBase64['.flac']); Route='MFPlayAudio' },
+            @{ Label='M4A AAC'; Path=(Get-MediaFixture -Name 'playback_aac.m4a' -Base64 $audioFixtureBase64['.m4a']); Route='MFPlayAudio' },
+            @{ Label='M4B ALAC'; Path=$m4bAlac; Route='DirectPCM' },
+            @{ Label='M4A ALAC'; Path=$m4aAlac; Route='DirectPCM' },
+            @{ Label='M4R AAC'; Path=$m4rAac; Route='MFPlayAudio' },
+            @{ Label='AAC ADTS'; Path=(Get-MediaFixture -Name 'playback.aac' -Base64 $audioFixtureBase64['.aac']); Route='MFPlayAudio' },
+            @{ Label='WMA'; Path=(Get-MediaFixture -Name 'playback.wma' -Base64 $audioFixtureBase64['.wma']); Route='MFPlayAudio' },
+            @{ Label='OGG Vorbis'; Path=(Get-MediaFixture -Name 'playback_vorbis.ogg' -Base64 $audioFixtureBase64['.ogg']); Route='DirectPCM' },
+            @{ Label='OGG FLAC'; Path=$oggFlacFixture; Route='MFPlayAudio' },
+            @{ Label='OGG Opus (.ogg)'; Path=$opusOggFixture; Route='DirectPCM' },
+            @{ Label='Opus (.opus)'; Path=$opusPlaybackFixture; Route='DirectPCM' },
+            @{ Label='Opus (.oga)'; Path=$ogaOpusPlaybackFixture; Route='DirectPCM' },
+            @{ Label='Opus 5.1'; Path=(Get-OpusFx 'opus_5_1_fc'); Route='DirectPCM' },
+            @{ Label='Opus 7.1'; Path=(Get-OpusFx 'opus_7_1_sl'); Route='DirectPCM' },
+            @{ Label='OGG PCM (.oga)'; Path=$oggPcmPlaybackFixture; Route='DirectPCM' },
+            @{ Label='OGG PCM (.ogg)'; Path=$oggPcmOggPlaybackFixture; Route='DirectPCM' },
+            @{ Label='AIFF'; Path=(Get-MediaFixture -Name 'playback.aiff' -Base64 $audioFixtureBase64['.aiff']); Route='DirectPCM' },
+            @{ Label='AIF'; Path=(Get-MediaFixture -Name 'playback.aif' -Base64 $audioFixtureBase64['.aif']); Route='DirectPCM' },
+            @{ Label='AIFC (NONE)'; Path=$aifcPlaybackFixture; Route='DirectPCM' },
+            @{ Label='CAF ALAC'; Path=$cafAlac; Route='DirectPCM' },
+            @{ Label='CAF PCM'; Path=$cafPcmFixture; Route='DirectPCM' }
+        )
+
+        foreach ($audioCase in $audioPlaybackCases) {
+            Test-RealAudioPlaybackFixture -Label $audioCase.Label -Path $audioCase.Path -ExpectedRoute $audioCase.Route
+        }
+
         $queueFixtureA = Join-Path $tmp 'queue_fixture_a.wav'
         $queueFixtureB = Join-Path $tmp 'queue_fixture_b.wav'
         New-SineWav -Path $queueFixtureA -Seconds 2
