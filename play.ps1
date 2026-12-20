@@ -18,7 +18,7 @@ $ErrorActionPreference = 'Stop'
 $MediaDir = $PSScriptRoot
 if ([string]::IsNullOrWhiteSpace($MediaDir)) { $MediaDir = (Get-Location).Path }
 
-$AudioExt = @('.mp3', '.wav', '.flac', '.m4a', '.m4b', '.aac', '.wma', '.ogg', '.oga', '.opus', '.aiff', '.aif', '.aifc', '.alac', '.caf')
+$AudioExt = @('.mp3', '.wav', '.flac', '.m4a', '.m4b', '.m4r', '.aac', '.wma', '.ogg', '.oga', '.opus', '.aiff', '.aif', '.aifc', '.alac', '.caf')
 $VideoExt = @('.mp4', '.mkv', '.avi', '.mov', '.wmv', '.m4v', '.webm')
 $AllExt   = $AudioExt + $VideoExt
 
@@ -9106,7 +9106,7 @@ try {
         Write-Host "====================================" -ForegroundColor DarkCyan
         Write-Host "   WINDOWS PS1 MEDIA PLAYER CLI" -ForegroundColor Cyan
         Write-Host "====================================" -ForegroundColor DarkCyan
-        Write-Host "  1. Audio  (MP3 / WAV / FLAC / M4A / M4B / AAC / WMA / OGG / OGA / OGG PCM / OPUS / AIFF / AIF / AIFC / ALAC / CAF)"
+        Write-Host "  1. Audio  (MP3 · WAV · FLAC · M4A/M4B/M4R · AAC · WMA · OGG/OGA/OPUS · AIFF/AIF/AIFC · ALAC · CAF)"
         Write-Host "  2. Video  (GUI window; also opens any audio file)"
         Write-Host "  0. Exit"
         Write-Host ""
